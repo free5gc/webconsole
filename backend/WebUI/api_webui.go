@@ -1,6 +1,7 @@
 package WebUI
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
@@ -18,32 +19,13 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
-	"github.com/free5gc/util/mongoapi"
+	"github.com/free5gc/webconsole/backend/internal/db"
 	"github.com/free5gc/webconsole/backend/logger"
 	"github.com/free5gc/webconsole/backend/webui_context"
-)
-
-const (
-	authSubsDataColl    = "subscriptionData.authenticationData.authenticationSubscription"
-	authWebSubsDataColl = "subscriptionData.authenticationData.webAuthenticationSubscription"
-	amDataColl          = "subscriptionData.provisionedData.amData"
-	smDataColl          = "subscriptionData.provisionedData.smData"
-	smfSelDataColl      = "subscriptionData.provisionedData.smfSelectionSubscriptionData"
-	amPolicyDataColl    = "policyData.ues.amData"
-	smPolicyDataColl    = "policyData.ues.smData"
-	flowRuleDataColl    = "policyData.ues.flowRule"
-	qosFlowDataColl     = "policyData.ues.qosFlow"
-	chargingDataColl    = "policyData.ues.chargingData"
-	userDataColl        = "userData"
-	tenantDataColl      = "tenantData"
-	identityDataColl    = "subscriptionData.identityData"
-	profileDataColl     = "profileData" // store profile data
 )
 
 // Security and configuration constants
@@ -73,51 +55,26 @@ func init() {
 
 // Create Admin's Tenant & Account
 func SetAdmin() {
-	err := mongoapi.RestfulAPIDeleteOne("tenantData", bson.M{"tenantName": "admin"})
-	if err != nil {
-		logger.InitLog.Errorf("RestfulAPIDeleteOne err: %+v", err)
-	}
-	err = mongoapi.RestfulAPIDeleteOne("userData", bson.M{"email": "admin"})
-	if err != nil {
-		logger.InitLog.Errorf("RestfulAPIDeleteOne err: %+v", err)
-	}
-
-	// Create Admin tenant
 	logger.InitLog.Infoln("Create tenant: admin")
-
-	adminTenantData := bson.M{
+	adminTenantData := db.Document{
 		"tenantId":   uuid.Must(uuid.NewRandom()).String(),
 		"tenantName": "admin",
 	}
 
-	_, err = mongoapi.RestfulAPIPutOne("tenantData", bson.M{"tenantName": "admin"}, adminTenantData)
-	if err != nil {
-		logger.InitLog.Errorf("RestfulAPIPutOne err: %+v", err)
-	}
-
-	AmdinTenant, err := mongoapi.RestfulAPIGetOne("tenantData", bson.M{"tenantName": "admin"})
-	if err != nil {
-		logger.InitLog.Errorf("RestfulAPIGetOne err: %+v", err)
-	}
-
-	// Create Admin user
 	logger.InitLog.Infoln("Create user: admin")
-
 	hash, err := bcrypt.GenerateFromPassword([]byte("free5gc"), DefaultBcryptCost)
 	if err != nil {
 		logger.InitLog.Errorf("GenerateFromPassword err: %+v", err)
 	}
-
-	adminUserData := bson.M{
+	adminUserData := db.Document{
 		"userId":            uuid.Must(uuid.NewRandom()).String(),
-		"tenantId":          AmdinTenant["tenantId"],
 		"email":             "admin",
 		"encryptedPassword": string(hash),
+		// tenantId is filled in from the stored admin tenant by EnsureAdmin.
 	}
 
-	_, err = mongoapi.RestfulAPIPutOne("userData", bson.M{"email": "admin"}, adminUserData)
-	if err != nil {
-		logger.InitLog.Errorf("RestfulAPIPutOne err: %+v", err)
+	if err = dbOp().EnsureAdmin(context.Background(), adminTenantData, adminUserData); err != nil {
+		logger.InitLog.Errorf("EnsureAdmin err: %+v", err)
 	}
 }
 
@@ -148,7 +105,9 @@ func sliceToByte(data []map[string]interface{}) (ret []byte) {
 	return
 }
 
-func toBsonM(data interface{}) (ret bson.M) {
+// toBsonM converts a struct to a document through JSON, so the stored field
+// names follow the json tags (name kept from before the DB layer).
+func toBsonM(data interface{}) (ret db.Document) {
 	tmp, err := json.Marshal(data)
 	if err != nil {
 		logger.ProcLog.Errorf("toBsonM err: %+v", err)
@@ -160,7 +119,7 @@ func toBsonM(data interface{}) (ret bson.M) {
 	return
 }
 
-func toBsonA(data interface{}) (ret bson.A) {
+func toBsonA(data interface{}) (ret []interface{}) {
 	tmp, err := json.Marshal(data)
 	if err != nil {
 		logger.ProcLog.Errorf("toBsonM err: %+v", err)
@@ -204,12 +163,11 @@ func getMsisdn(gpsis interface{}) string { // select first msisdn from gpsis
 	return msisdn
 }
 
-func gpsiToSupi(ueId string) string { // input ueId could be: IMSI, GPSI
+func gpsiToSupi(ctx context.Context, ueId string) string { // input ueId could be: IMSI, GPSI
 	// If ueId is IMSI, immediately return IMSI without modify.
 	// If ueId prefix is "msisdn-", it means that ueId now is GPSI (MSISDN), and we have to map to SUPI.
 	if strings.HasPrefix(ueId, "msisdn-") {
-		filter := bson.M{"gpsi": ueId}
-		dbResult, err := mongoapi.RestfulAPIGetOne(identityDataColl, filter)
+		dbResult, err := orNil(dbOp().GetIdentityByGpsi(ctx, ueId))
 		if err != nil {
 			logger.ProcLog.Errorf("GetSupibyMsisdn err: %+v", err)
 		}
@@ -237,8 +195,7 @@ func sendResponseToClient(c *gin.Context, response *http.Response) {
 
 func sendResponseToClientFilterTenant(c *gin.Context, response *http.Response, tenantId string) {
 	// Subscription data.
-	filterTenantIdOnly := bson.M{"tenantId": tenantId}
-	amDataList, err := mongoapi.RestfulAPIGetMany(amDataColl, filterTenantIdOnly)
+	amDataList, err := dbOp().ListAmDataByTenant(c.Request.Context(), tenantId)
 	if err != nil {
 		logger.ProcLog.Errorf("sendResponseToClientFilterTenant err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
@@ -332,8 +289,7 @@ func Login(c *gin.Context) {
 		return
 	}
 
-	filterEmail := bson.M{"email": login.Username}
-	userData, err := mongoapi.RestfulAPIGetOne(userDataColl, filterEmail)
+	userData, err := orNil(dbOp().GetUserByEmail(c.Request.Context(), login.Username))
 	if err != nil {
 		logger.ProcLog.Errorf("Login err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
@@ -528,7 +484,7 @@ func GetTenants(c *gin.Context) {
 		return
 	}
 
-	tenantDataInterface, err := mongoapi.RestfulAPIGetMany(tenantDataColl, bson.M{})
+	tenantDataInterface, err := dbOp().ListTenants(c.Request.Context())
 	if err != nil {
 		logger.ProcLog.Errorf("GetTenants err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
@@ -554,15 +510,14 @@ func GetTenantByID(c *gin.Context) {
 
 	tenantId := c.Param("tenantId")
 
-	filterTenantIdOnly := bson.M{"tenantId": tenantId}
-	tenantDataInterface, err := mongoapi.RestfulAPIGetOne(tenantDataColl, filterTenantIdOnly)
+	tenantDataInterface, err := orNil(dbOp().GetTenant(c.Request.Context(), tenantId))
 	if err != nil {
 		logger.ProcLog.Errorf("GetTenantByID err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
 	if len(tenantDataInterface) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 
@@ -596,8 +551,7 @@ func PostTenant(c *gin.Context) {
 	}
 
 	tenantBsonM := toBsonM(tenantData)
-	filterTenantIdOnly := bson.M{"tenantId": tenantData.TenantId}
-	if _, err := mongoapi.RestfulAPIPost(tenantDataColl, filterTenantIdOnly, tenantBsonM); err != nil {
+	if err := dbOp().PutTenant(c.Request.Context(), tenantData.TenantId, tenantBsonM); err != nil {
 		logger.ProcLog.Errorf("PostTenant err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
@@ -616,15 +570,14 @@ func PutTenantByID(c *gin.Context) {
 
 	tenantId := c.Param("tenantId")
 
-	filterTenantIdOnly := bson.M{"tenantId": tenantId}
-	tenantDataInterface, err := mongoapi.RestfulAPIGetOne(tenantDataColl, filterTenantIdOnly)
+	tenantDataInterface, err := orNil(dbOp().GetTenant(c.Request.Context(), tenantId))
 	if err != nil {
 		logger.ProcLog.Errorf("PutTenantByID err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
 	if len(tenantDataInterface) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 
@@ -636,8 +589,7 @@ func PutTenantByID(c *gin.Context) {
 	tenantData.TenantId = tenantId
 
 	tenantBsonM := toBsonM(tenantData)
-	filterTenantIdOnly = bson.M{"tenantId": tenantId}
-	if _, err_post := mongoapi.RestfulAPIPost(tenantDataColl, filterTenantIdOnly, tenantBsonM); err_post != nil {
+	if err_post := dbOp().PutTenant(c.Request.Context(), tenantId, tenantBsonM); err_post != nil {
 		logger.ProcLog.Errorf("PutTenantByID err: %+v", err_post)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
@@ -655,19 +607,8 @@ func DeleteTenantByID(c *gin.Context) {
 	}
 
 	tenantId := c.Param("tenantId")
-	filterTenantIdOnly := bson.M{"tenantId": tenantId}
 
-	if err := mongoapi.RestfulAPIDeleteMany(amDataColl, filterTenantIdOnly); err != nil {
-		logger.ProcLog.Errorf("DeleteTenantByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	if err := mongoapi.RestfulAPIDeleteMany(userDataColl, filterTenantIdOnly); err != nil {
-		logger.ProcLog.Errorf("DeleteTenantByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	if err := mongoapi.RestfulAPIDeleteOne(tenantDataColl, filterTenantIdOnly); err != nil {
+	if err := dbOp().DeleteTenant(c.Request.Context(), tenantId); err != nil {
 		logger.ProcLog.Errorf("DeleteTenantByID err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
@@ -677,9 +618,8 @@ func DeleteTenantByID(c *gin.Context) {
 }
 
 // Utility function.
-func GetTenantById(tenantId string) map[string]interface{} {
-	filterTenantIdOnly := bson.M{"tenantId": tenantId}
-	tenantData, err := mongoapi.RestfulAPIGetOne(tenantDataColl, filterTenantIdOnly)
+func GetTenantById(ctx context.Context, tenantId string) map[string]interface{} {
+	tenantData, err := orNil(dbOp().GetTenant(ctx, tenantId))
 	if err != nil {
 		logger.ProcLog.Errorf("GetTenantById err: %+v", err)
 		return nil
@@ -697,13 +637,12 @@ func GetUsers(c *gin.Context) {
 	}
 
 	tenantId := c.Param("tenantId")
-	if len(GetTenantById(tenantId)) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+	if len(GetTenantById(c.Request.Context(), tenantId)) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 
-	filterTenantIdOnly := bson.M{"tenantId": tenantId}
-	userDataInterface, err := mongoapi.RestfulAPIGetMany(userDataColl, filterTenantIdOnly)
+	userDataInterface, err := dbOp().ListUsers(c.Request.Context(), tenantId)
 	if err != nil {
 		logger.ProcLog.Errorf("GetUsers err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
@@ -734,21 +673,20 @@ func GetUserByID(c *gin.Context) {
 	}
 
 	tenantId := c.Param("tenantId")
-	if len(GetTenantById(tenantId)) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+	if len(GetTenantById(c.Request.Context(), tenantId)) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 	userId := c.Param("userId")
 
-	filterUserIdOnly := bson.M{"tenantId": tenantId, "userId": userId}
-	userDataInterface, err := mongoapi.RestfulAPIGetOne(userDataColl, filterUserIdOnly)
+	userDataInterface, err := orNil(dbOp().GetUser(c.Request.Context(), tenantId, userId))
 	if err != nil {
 		logger.ProcLog.Errorf("GetUserByID err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
 	if len(userDataInterface) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 
@@ -774,8 +712,8 @@ func PostUserByID(c *gin.Context) {
 	}
 
 	tenantId := c.Param("tenantId")
-	if len(GetTenantById(tenantId)) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+	if len(GetTenantById(c.Request.Context(), tenantId)) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 
@@ -785,8 +723,7 @@ func PostUserByID(c *gin.Context) {
 		return
 	}
 
-	filterEmail := bson.M{"email": userData.Email}
-	userWithEmailData, err := mongoapi.RestfulAPIGetOne(userDataColl, filterEmail)
+	userWithEmailData, err := orNil(dbOp().GetUserByEmail(c.Request.Context(), userData.Email))
 	if err != nil {
 		logger.ProcLog.Errorf("PostUserByID err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
@@ -809,8 +746,8 @@ func PostUserByID(c *gin.Context) {
 	userData.EncryptedPassword = string(hash)
 
 	userBsonM := toBsonM(userData)
-	filterUserIdOnly := bson.M{"tenantId": userData.TenantId, "userId": userData.UserId}
-	if _, err_post := mongoapi.RestfulAPIPost(userDataColl, filterUserIdOnly, userBsonM); err_post != nil {
+	if err_post := dbOp().PutUser(
+		c.Request.Context(), userData.TenantId, userData.UserId, userBsonM); err_post != nil {
 		logger.ProcLog.Errorf("PostUserByID err: %+v", err_post)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
@@ -828,8 +765,8 @@ func PutUserByID(c *gin.Context) {
 	}
 
 	tenantId := c.Param("tenantId")
-	if len(GetTenantById(tenantId)) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+	if len(GetTenantById(c.Request.Context(), tenantId)) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 	userId := c.Param("userId")
@@ -840,15 +777,14 @@ func PutUserByID(c *gin.Context) {
 		return
 	}
 
-	filterUserIdOnly := bson.M{"tenantId": tenantId, "userId": userId}
-	userDataInterface, err := mongoapi.RestfulAPIGetOne(userDataColl, filterUserIdOnly)
+	userDataInterface, err := orNil(dbOp().GetUser(c.Request.Context(), tenantId, userId))
 	if err != nil {
 		logger.ProcLog.Errorf("PutUserByID err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
 	if len(userDataInterface) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 
@@ -861,15 +797,14 @@ func PutUserByID(c *gin.Context) {
 	}
 
 	if newUserData.Email != "" && newUserData.Email != userData.Email {
-		filterEmail := bson.M{"email": newUserData.Email}
-		sameEmailInterface, err_get := mongoapi.RestfulAPIGetOne(userDataColl, filterEmail)
+		sameEmailInterface, err_get := orNil(dbOp().GetUserByEmail(c.Request.Context(), newUserData.Email))
 		if err_get != nil {
 			logger.ProcLog.Errorf("PutUserByID err: %+v", err_get)
 			c.JSON(http.StatusInternalServerError, gin.H{})
 			return
 		}
 		if len(sameEmailInterface) != 0 {
-			c.JSON(http.StatusBadRequest, bson.M{})
+			c.JSON(http.StatusBadRequest, gin.H{})
 			return
 		}
 		userData.Email = newUserData.Email
@@ -886,7 +821,7 @@ func PutUserByID(c *gin.Context) {
 	}
 
 	userBsonM := toBsonM(userData)
-	if _, err_post := mongoapi.RestfulAPIPost(userDataColl, filterUserIdOnly, userBsonM); err_post != nil {
+	if err_post := dbOp().PutUser(c.Request.Context(), tenantId, userId, userBsonM); err_post != nil {
 		logger.ProcLog.Errorf("PutUserByID err: %+v", err_post)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
@@ -904,14 +839,13 @@ func DeleteUserByID(c *gin.Context) {
 	}
 
 	tenantId := c.Param("tenantId")
-	if len(GetTenantById(tenantId)) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+	if len(GetTenantById(c.Request.Context(), tenantId)) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 	userId := c.Param("userId")
 
-	filterUserIdOnly := bson.M{"tenantId": tenantId, "userId": userId}
-	if err := mongoapi.RestfulAPIDeleteOne(userDataColl, filterUserIdOnly); err != nil {
+	if err := dbOp().DeleteUser(c.Request.Context(), tenantId, userId); err != nil {
 		logger.ProcLog.Errorf("DeleteUserByID err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
@@ -938,29 +872,22 @@ func GetSubscribers(c *gin.Context) {
 	isAdmin := CheckAuth(c)
 
 	subsList := make([]SubsListIE, 0)
-	amDataList, err := mongoapi.RestfulAPIGetMany(amDataColl, bson.M{})
+	entries, err := dbOp().ListSubscribers(c.Request.Context())
 	if err != nil {
 		logger.ProcLog.Errorf("GetSubscribers err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
 
-	for _, amData := range amDataList {
+	for _, entry := range entries {
+		amData := entry.AmData
 		ueId := amData["ueId"]
 		servingPlmnId := amData["servingPlmnId"]
 		gpsi := getMsisdn(amData["gpsis"])
 		tenantId := amData["tenantId"]
 
-		filterUeIdOnly := bson.M{"ueId": ueId}
-		authSubsDataInterface, err_get := mongoapi.RestfulAPIGetOne(authWebSubsDataColl, filterUeIdOnly)
-		if err_get != nil {
-			logger.ProcLog.Errorf("GetSubscribers err: %+v", err_get)
-			c.JSON(http.StatusInternalServerError, gin.H{})
-			return
-		}
-
 		var authSubsData AuthSub
-		if err = json.Unmarshal(mapToByte(authSubsDataInterface), &authSubsData); err != nil {
+		if err = json.Unmarshal(mapToByte(entry.WebAuthenticationSubscription), &authSubsData); err != nil {
 			logger.ProcLog.Errorf("GetSubscribers err: %+v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{})
 			return
@@ -979,9 +906,11 @@ func GetSubscribers(c *gin.Context) {
 	c.JSON(http.StatusOK, subsList)
 }
 
-func getSubscriberAMData(ueId string, servingPlmnId string) (map[string]interface{}, error) {
-	filter := bson.M{"ueId": ueId, "servingPlmnId": servingPlmnId}
-	return mongoapi.RestfulAPIGetOne(amDataColl, filter)
+func getSubscriberAMData(
+	ctx context.Context, ueId string, servingPlmnId string,
+) (map[string]interface{}, error) {
+	return orNil(dbOp().GetAmData(ctx,
+		db.SubscriberKey{UeId: ueId, ServingPlmnId: servingPlmnId}))
 }
 
 func subscriberTenantID(amData map[string]interface{}) (string, bool) {
@@ -1011,7 +940,7 @@ func canAccessSubscriberTenant(c *gin.Context, tenantId string) bool {
 }
 
 func requireSubscriberAccess(c *gin.Context, ueId string, servingPlmnId string) (map[string]interface{}, bool) {
-	amData, err := getSubscriberAMData(ueId, servingPlmnId)
+	amData, err := getSubscriberAMData(c.Request.Context(), ueId, servingPlmnId)
 	if err != nil {
 		logger.ProcLog.Errorf("requireSubscriberAccess err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
@@ -1036,7 +965,7 @@ func authorizeSubscriberIfExists(
 	ueId string,
 	servingPlmnId string,
 ) (map[string]interface{}, bool, bool) {
-	amData, err := getSubscriberAMData(ueId, servingPlmnId)
+	amData, err := getSubscriberAMData(c.Request.Context(), ueId, servingPlmnId)
 	if err != nil {
 		logger.ProcLog.Errorf("authorizeSubscriberIfExists err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
@@ -1068,24 +997,6 @@ func claimsWithTenant(claims jwt.MapClaims, tenantId string) jwt.MapClaims {
 	return scopedClaims
 }
 
-func tenantScopedFilter(filter bson.M, claims jwt.MapClaims) bson.M {
-	if claims == nil || isAdminClaims(claims) {
-		return filter
-	}
-
-	tenantId, ok := getClaimString(claims, "tenantId")
-	if !ok {
-		return filter
-	}
-
-	scopedFilter := bson.M{}
-	for key, value := range filter {
-		scopedFilter[key] = value
-	}
-	scopedFilter["tenantId"] = tenantId
-	return scopedFilter
-}
-
 // Get subscriber by IMSI(ueId) and PlmnID(servingPlmnId)
 func GetSubscriberByID(c *gin.Context) {
 	setCorsHeader(c)
@@ -1103,7 +1014,7 @@ func GetSubscriberByID(c *gin.Context) {
 	var subsData SubsData
 
 	ueId := c.Param("ueId")
-	ueId = gpsiToSupi(ueId)
+	ueId = gpsiToSupi(c.Request.Context(), ueId)
 	servingPlmnId := c.Param("servingPlmnId")
 	// checking whether gpsi is successfully transformed to supi or not
 	if ueId == "" {
@@ -1113,62 +1024,26 @@ func GetSubscriberByID(c *gin.Context) {
 		})
 		return
 	}
-	filterUeIdOnly := bson.M{"ueId": ueId}
-	filter := bson.M{"ueId": ueId, "servingPlmnId": servingPlmnId}
-
 	amDataDataInterface, ok := requireSubscriberAccess(c, ueId, servingPlmnId)
 	if !ok {
 		return
 	}
 
-	authSubsDataInterface, err := mongoapi.RestfulAPIGetOne(authWebSubsDataColl, filterUeIdOnly)
+	stored, err := dbOp().GetSubscriber(c.Request.Context(),
+		db.SubscriberKey{UeId: ueId, ServingPlmnId: servingPlmnId})
 	if err != nil {
 		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
 	}
-	smDataDataInterface, err := mongoapi.RestfulAPIGetMany(smDataColl, filter)
-	if err != nil {
-		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	smfSelDataInterface, err := mongoapi.RestfulAPIGetOne(smfSelDataColl, filter)
-	if err != nil {
-		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	amPolicyDataInterface, err := mongoapi.RestfulAPIGetOne(amPolicyDataColl, filterUeIdOnly)
-	if err != nil {
-		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	smPolicyDataInterface, err := mongoapi.RestfulAPIGetOne(smPolicyDataColl, filterUeIdOnly)
-	if err != nil {
-		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	flowRuleDataInterface, err := mongoapi.RestfulAPIGetMany(flowRuleDataColl, filter)
-	if err != nil {
-		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	qosFlowInterface, err := mongoapi.RestfulAPIGetMany(qosFlowDataColl, filter)
-	if err != nil {
-		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	chargingDatasInterface, err := mongoapi.RestfulAPIGetMany(chargingDataColl, filter)
-	if err != nil {
-		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
+	authSubsDataInterface := stored.WebAuthenticationSubscription
+	smDataDataInterface := stored.SmData
+	smfSelDataInterface := stored.SmfSelectionData
+	amPolicyDataInterface := stored.AmPolicyData
+	smPolicyDataInterface := stored.SmPolicyData
+	flowRuleDataInterface := stored.FlowRules
+	qosFlowInterface := stored.QosFlows
+	chargingDatasInterface := stored.ChargingData
 
 	var authSubsData WebAuthenticationSubscription
 	if err = json.Unmarshal(mapToByte(authSubsDataInterface), &authSubsData); err != nil {
@@ -1457,7 +1332,7 @@ func PostSubscriberByID(c *gin.Context) {
 	for i := 0; i < userNumberTemp; i++ {
 		ueId = fmt.Sprintf("imsi-%015d", ueIdTemp)
 		if gpsiInt != 0 {
-			if !validate(ueId, gpsi) {
+			if !validate(c.Request.Context(), ueId, gpsi) {
 				logger.ProcLog.Errorf("duplicate gpsi: %v", gpsi)
 				c.JSON(http.StatusBadRequest, gin.H{
 					"cause": "duplicate gpsi",
@@ -1471,12 +1346,12 @@ func PostSubscriberByID(c *gin.Context) {
 		subsData.AccessAndMobilitySubscriptionData.Gpsis[0] = gpsi
 		// create a msisdn-supi map
 		logger.ProcLog.Infof("PostSubscriberByID gpsi: %+v", subsData.AccessAndMobilitySubscriptionData.Gpsis[0])
-		identityDataOperation(ueId, gpsi, "post")
-		filterUeIdOnly := bson.M{"ueId": ueId}
+		identityDataOperation(c.Request.Context(), ueId, gpsi, "post")
 
 		// Lookup same UE ID of other tenant's subscription.
 		if claims != nil {
-			authSubsDataInterface, err_get := mongoapi.RestfulAPIGetOne(authWebSubsDataColl, filterUeIdOnly)
+			authSubsDataInterface, err_get := orNil(
+				dbOp().GetWebAuthenticationSubscription(c.Request.Context(), ueId))
 			if err_get != nil {
 				logger.ProcLog.Errorf("PostSubscriberByID err: %+v", err_get)
 				c.JSON(http.StatusInternalServerError, gin.H{})
@@ -1487,20 +1362,19 @@ func PostSubscriberByID(c *gin.Context) {
 				return
 			}
 		}
-		dbOperation(ueId, servingPlmnId, "post", &subsData, nil, claims, false)
+		dbOperation(c.Request.Context(), ueId, servingPlmnId, "post", &subsData, nil, claims, false)
 	}
 	c.JSON(http.StatusCreated, gin.H{})
 }
 
 // ctfang
 
-func validate(supi string, gpsi string) bool {
+func validate(ctx context.Context, supi string, gpsi string) bool {
 	// If GPSI is empty, skip to check it.
 	if gpsi == "msisdn-" {
 		return true
 	}
-	filter := bson.M{"gpsi": gpsi}
-	identityData, err := mongoapi.RestfulAPIGetOne(identityDataColl, filter)
+	identityData, err := orNil(dbOp().GetIdentityByGpsi(ctx, gpsi))
 	if err != nil {
 		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
 	}
@@ -1511,18 +1385,15 @@ func validate(supi string, gpsi string) bool {
 	}
 }
 
-func identityDataOperation(supi string, gpsi string, method string) {
-	filter := bson.M{"ueId": supi}
-	data := bson.M{"ueId": supi, "gpsi": gpsi}
-
+func identityDataOperation(ctx context.Context, supi string, gpsi string, method string) {
 	if method == "put" || method == "post" {
 		if gpsi != "" {
-			if _, err := mongoapi.RestfulAPIPutOne(identityDataColl, filter, data); err != nil {
+			if err := dbOp().PutIdentityData(ctx, supi, gpsi); err != nil {
 				logger.ProcLog.Errorf("PutIdentityData err: %+v", err)
 			}
 		} else {
 			// delete
-			if err := mongoapi.RestfulAPIDeleteOne(identityDataColl, filter); err != nil {
+			if err := dbOp().DeleteIdentityData(ctx, supi); err != nil {
 				logger.ProcLog.Errorf("DeleteIdentityData err: %+v", err)
 			}
 		}
@@ -1573,7 +1444,12 @@ func sendRechargeNotification(ueId string, rg int32) {
 	}
 }
 
+// dbOperation writes or deletes subscribers through the DB layer. The DB
+// layer carries on after a failed write and returns the failures joined; they
+// are logged one per line and the handlers keep answering as before (errors
+// were only logged here too).
 func dbOperation(
+	ctx context.Context,
 	ueId string,
 	servingPlmnId string,
 	method string,
@@ -1582,280 +1458,94 @@ func dbOperation(
 	claims jwt.MapClaims,
 	multiple bool,
 ) {
-	filterUeIdOnly := bson.M{"ueId": ueId}
-	filter := bson.M{"ueId": ueId, "servingPlmnId": servingPlmnId}
+	key := db.SubscriberKey{UeId: ueId, ServingPlmnId: servingPlmnId}
 
-	// Replace all data with new one
 	switch method {
-	case "put":
-		if err := mongoapi.RestfulAPIDeleteMany(flowRuleDataColl, filter); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
-		if err := mongoapi.RestfulAPIDeleteMany(qosFlowDataColl, filter); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
-		if err := mongoapi.RestfulAPIDeleteMany(chargingDataColl, filter); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
 	case "delete":
 		if multiple {
-			multipleFilterUeIdOnlyConditions, multipleFliterConditions := []bson.M{}, []bson.M{}
-			for _, subsData := range subsDatas {
-				multipleFilterUeIdOnlyConditions = append(multipleFilterUeIdOnlyConditions, bson.M{
-					"ueId": subsData.UeId,
-				})
-				multipleFliterConditions = append(multipleFliterConditions, bson.M{
-					"ueId":          subsData.UeId,
-					"servingPlmnId": subsData.PlmnID,
-				})
+			keys := make([]db.SubscriberKey, 0, len(subsDatas))
+			for _, s := range subsDatas {
+				keys = append(keys, db.SubscriberKey{UeId: s.UeId, ServingPlmnId: s.PlmnID})
 			}
-
-			multipleFliterUeIdOnly, multipleFliter := bson.M{
-				"$or": multipleFilterUeIdOnlyConditions,
-			}, bson.M{
-				"$or": multipleFliterConditions,
-			}
-			multipleFliterUeIdOnlyScoped := tenantScopedFilter(multipleFliterUeIdOnly, claims)
-			multipleFliterScoped := tenantScopedFilter(multipleFliter, claims)
-
-			if err := mongoapi.RestfulAPIDeleteMany(authSubsDataColl, multipleFliterUeIdOnlyScoped); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(authWebSubsDataColl, multipleFliterUeIdOnlyScoped); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(amDataColl, multipleFliterScoped); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(smDataColl, multipleFliter); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(flowRuleDataColl, multipleFliter); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(smfSelDataColl, multipleFliter); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(amPolicyDataColl, multipleFliterUeIdOnly); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(smPolicyDataColl, multipleFliterUeIdOnly); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(qosFlowDataColl, multipleFliter); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(chargingDataColl, multipleFliter); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleSubscribers err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(identityDataColl, multipleFliterUeIdOnly); err != nil {
-				logger.ProcLog.Errorf("DeleteMultipleIdnetityDatas err: %+v", err)
-			}
+			logDbErrors("DeleteMultipleSubscribers", dbOp().DeleteSubscribers(ctx, keys, tenantScope(claims)))
 		} else {
-			filterUeIdOnlyScoped := tenantScopedFilter(filterUeIdOnly, claims)
-			filterScoped := tenantScopedFilter(filter, claims)
-
-			if err := mongoapi.RestfulAPIDeleteOne(authSubsDataColl, filterUeIdOnlyScoped); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteOne(authWebSubsDataColl, filterUeIdOnlyScoped); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteOne(amDataColl, filterScoped); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(smDataColl, filter); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(flowRuleDataColl, filter); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteOne(smfSelDataColl, filter); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteOne(amPolicyDataColl, filterUeIdOnly); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteOne(smPolicyDataColl, filterUeIdOnly); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(qosFlowDataColl, filter); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteMany(chargingDataColl, filter); err != nil {
-				logger.ProcLog.Errorf("DeleteSubscriberByID err: %+v", err)
-			}
-			if err := mongoapi.RestfulAPIDeleteOne(identityDataColl, filterUeIdOnly); err != nil {
-				logger.ProcLog.Errorf("DeleteIdnetityData err: %+v", err)
-			}
+			logDbErrors("DeleteSubscriberByID", dbOp().DeleteSubscriber(ctx, key, tenantScope(claims)))
+		}
+	case "post", "put":
+		sub := toSubscriberWrite(key, subsData, claims)
+		var (
+			events []db.RechargeEvent
+			err    error
+		)
+		if method == "put" {
+			events, err = dbOp().ReplaceSubscriber(ctx, sub)
+			logDbErrors("PutSubscriberByID", err)
+		} else {
+			events, err = dbOp().CreateSubscriber(ctx, sub)
+			logDbErrors("PostSubscriberByID", err)
+		}
+		// Before the abstraction the notification was sent in the middle of
+		// the writes, before the new quota was stored; now it is sent after,
+		// and only for charging records that were stored.
+		for _, ev := range events {
+			sendRechargeNotification(ev.UeId, ev.RatingGroup)
 		}
 	}
-	if method == "post" || method == "put" {
-		webAuthSubsBsonM := toBsonM(subsData.WebAuthenticationSubscription)
-		webAuthSubsBsonM["ueId"] = ueId
+}
 
-		authSubs, errModel := WebAuthSubToModels(subsData.WebAuthenticationSubscription)
-		if errModel != nil {
-			logger.ProcLog.Errorf("WebAuthSubToModels err: %+v", errModel)
-		}
-		authSubsBsonM := toBsonM(authSubs)
-		authSubsBsonM["ueId"] = ueId
-
-		if tenantId, ok := getClaimString(claims, "tenantId"); ok {
-			webAuthSubsBsonM["tenantId"] = tenantId
-			authSubsBsonM["tenantId"] = tenantId
-		}
-
-		amDataBsonM := toBsonM(subsData.AccessAndMobilitySubscriptionData)
-		amDataBsonM["ueId"] = ueId
-		amDataBsonM["servingPlmnId"] = servingPlmnId
-		if tenantId, ok := getClaimString(claims, "tenantId"); ok {
-			amDataBsonM["tenantId"] = tenantId
-		}
-
-		// Replace all data with new one
-		if err := mongoapi.RestfulAPIDeleteMany(smDataColl, filter); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
-		for _, data := range subsData.SessionManagementSubscriptionData {
-			smDataBsonM := toBsonM(data)
-			smDataBsonM["ueId"] = ueId
-			smDataBsonM["servingPlmnId"] = servingPlmnId
-			filterSmData := bson.M{"ueId": ueId, "servingPlmnId": servingPlmnId, "snssai": data.SingleNssai}
-			if _, err := mongoapi.RestfulAPIPutOne(smDataColl, filterSmData, smDataBsonM); err != nil {
-				logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-			}
-		}
-
-		for key, SnssaiData := range subsData.SmPolicyData.SmPolicySnssaiData {
-			tmpSmPolicyDnnData := make(map[string]models.Udr_DR_SmPolicyDnnData)
-			for dnnKey, dnn := range SnssaiData.SmPolicyDnnData {
-				escapedDnn := EscapeDnn(dnnKey)
-				tmpSmPolicyDnnData[escapedDnn] = dnn
-			}
-			SnssaiData.SmPolicyDnnData = tmpSmPolicyDnnData
-			subsData.SmPolicyData.SmPolicySnssaiData[key] = SnssaiData
-		}
-
-		smfSelSubsBsonM := toBsonM(subsData.SmfSelectionSubscriptionData)
-		smfSelSubsBsonM["ueId"] = ueId
-		smfSelSubsBsonM["servingPlmnId"] = servingPlmnId
-		amPolicyDataBsonM := toBsonM(subsData.AmPolicyData)
-		amPolicyDataBsonM["ueId"] = ueId
-		smPolicyDataBsonM := toBsonM(subsData.SmPolicyData)
-		smPolicyDataBsonM["ueId"] = ueId
-
-		if len(subsData.FlowRules) == 0 {
-			logger.ProcLog.Infoln("No Flow Rule")
-		} else {
-			flowRulesBsonA := make([]interface{}, 0, len(subsData.FlowRules))
-			for _, flowRule := range subsData.FlowRules {
-				flowRuleBsonM := toBsonM(flowRule)
-				flowRuleBsonM["ueId"] = ueId
-				flowRuleBsonM["servingPlmnId"] = servingPlmnId
-				flowRulesBsonA = append(flowRulesBsonA, flowRuleBsonM)
-			}
-			if err := mongoapi.RestfulAPIPostMany(flowRuleDataColl, filter, flowRulesBsonA); err != nil {
-				logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-			}
-		}
-
-		if len(subsData.QosFlows) == 0 {
-			logger.ProcLog.Infoln("No QoS Flow")
-		} else {
-			qosFlowBsonA := make([]interface{}, 0, len(subsData.QosFlows))
-			for _, qosFlow := range subsData.QosFlows {
-				qosFlowBsonM := toBsonM(qosFlow)
-				qosFlowBsonM["ueId"] = ueId
-				qosFlowBsonM["servingPlmnId"] = servingPlmnId
-				qosFlowBsonA = append(qosFlowBsonA, qosFlowBsonM)
-			}
-			if err := mongoapi.RestfulAPIPostMany(qosFlowDataColl, filter, qosFlowBsonA); err != nil {
-				logger.ProcLog.Errorf("PostSubscriberByID err: %+v", err)
-			}
-		}
-
-		if len(subsData.ChargingDatas) == 0 {
-			logger.ProcLog.Infoln("No Charging Data")
-		} else {
-			for _, chargingData := range subsData.ChargingDatas {
-				var previousChargingData ChargingData
-				var chargingFilter primitive.M
-
-				chargingDataBsonM := toBsonM(chargingData)
-				// Clear quota for offline charging flow
-				if chargingData.ChargingMethod == ChargingOffline {
-					chargingDataBsonM["quota"] = "0"
-				}
-
-				if chargingData.Dnn != "" && chargingData.Filter != "" {
-					// Flow-level charging
-					chargingFilter = bson.M{
-						"ueId": ueId, "servingPlmnId": servingPlmnId,
-						"snssai": chargingData.Snssai,
-						"dnn":    chargingData.Dnn,
-						"qosRef": chargingData.QosRef,
-						"filter": chargingData.Filter,
-					}
-				} else {
-					// Slice-level charging
-					chargingFilter = bson.M{
-						"ueId": ueId, "servingPlmnId": servingPlmnId,
-						"snssai": chargingData.Snssai,
-						"qosRef": chargingData.QosRef,
-						"dnn":    "",
-						"filter": "",
-					}
-					chargingDataBsonM["dnn"] = ""
-					chargingDataBsonM["filter"] = ""
-				}
-
-				previousChargingDataInterface, err := mongoapi.RestfulAPIGetOne(chargingDataColl, chargingFilter)
-				if err != nil {
-					logger.ProcLog.Errorf("PostSubscriberByID err: %+v", err)
-				}
-				err = json.Unmarshal(mapToByte(previousChargingDataInterface), &previousChargingData)
-				if err != nil {
-					logger.ProcLog.Error(err)
-				}
-
-				ratingGroup := previousChargingDataInterface["ratingGroup"]
-				if ratingGroup != nil {
-					rg := ratingGroup.(int32)
-					chargingDataBsonM["ratingGroup"] = rg
-					if previousChargingData.Quota != chargingData.Quota {
-						sendRechargeNotification(ueId, rg)
-					}
-				}
-
-				chargingDataBsonM["ueId"] = ueId
-				chargingDataBsonM["servingPlmnId"] = servingPlmnId
-
-				if _, err_put := mongoapi.RestfulAPIPutOne(chargingDataColl, chargingFilter, chargingDataBsonM); err_put != nil {
-					logger.ProcLog.Errorf("PostSubscriberByID err: %+v", err_put)
-				}
-			}
-		}
-
-		if _, err := mongoapi.RestfulAPIPutOne(authWebSubsDataColl, filterUeIdOnly, webAuthSubsBsonM); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
-		if _, err := mongoapi.RestfulAPIPutOne(authSubsDataColl, filterUeIdOnly, authSubsBsonM); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
-		if _, err := mongoapi.RestfulAPIPutOne(amDataColl, filter, amDataBsonM); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
-		if _, err := mongoapi.RestfulAPIPutOne(smfSelDataColl, filter, smfSelSubsBsonM); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
-		if _, err := mongoapi.RestfulAPIPutOne(amPolicyDataColl, filterUeIdOnly, amPolicyDataBsonM); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
-		if _, err := mongoapi.RestfulAPIPutOne(smPolicyDataColl, filterUeIdOnly, smPolicyDataBsonM); err != nil {
-			logger.ProcLog.Errorf("PutSubscriberByID err: %+v", err)
-		}
+// toSubscriberWrite converts the API body into the records the DB layer stores.
+func toSubscriberWrite(key db.SubscriberKey, subsData *SubsData, claims jwt.MapClaims) *db.SubscriberWrite {
+	authSubs, errModel := WebAuthSubToModels(subsData.WebAuthenticationSubscription)
+	if errModel != nil {
+		logger.ProcLog.Errorf("WebAuthSubToModels err: %+v", errModel)
 	}
+	tenantId, _ := getClaimString(claims, "tenantId")
+
+	for key, SnssaiData := range subsData.SmPolicyData.SmPolicySnssaiData {
+		tmpSmPolicyDnnData := make(map[string]models.Udr_DR_SmPolicyDnnData)
+		for dnnKey, dnn := range SnssaiData.SmPolicyDnnData {
+			escapedDnn := EscapeDnn(dnnKey)
+			tmpSmPolicyDnnData[escapedDnn] = dnn
+		}
+		SnssaiData.SmPolicyDnnData = tmpSmPolicyDnnData
+		subsData.SmPolicyData.SmPolicySnssaiData[key] = SnssaiData
+	}
+
+	sub := &db.SubscriberWrite{
+		SubscriberKey:                 key,
+		TenantId:                      tenantId,
+		WebAuthenticationSubscription: toBsonM(subsData.WebAuthenticationSubscription),
+		AuthenticationSubscription:    toBsonM(authSubs),
+		AmData:                        toBsonM(subsData.AccessAndMobilitySubscriptionData),
+		SmfSelectionData:              toBsonM(subsData.SmfSelectionSubscriptionData),
+		AmPolicyData:                  toBsonM(subsData.AmPolicyData),
+		SmPolicyData:                  toBsonM(subsData.SmPolicyData),
+	}
+	for _, data := range subsData.SessionManagementSubscriptionData {
+		sub.SmData = append(sub.SmData, db.SmDataEntry{SingleNssai: data.SingleNssai, Doc: toBsonM(data)})
+	}
+	for _, flowRule := range subsData.FlowRules {
+		sub.FlowRules = append(sub.FlowRules, toBsonM(flowRule))
+	}
+	for _, qosFlow := range subsData.QosFlows {
+		sub.QosFlows = append(sub.QosFlows, toBsonM(qosFlow))
+	}
+	for _, chargingData := range subsData.ChargingDatas {
+		doc := toBsonM(chargingData)
+		// Clear quota for offline charging flow
+		if chargingData.ChargingMethod == ChargingOffline {
+			doc["quota"] = "0"
+		}
+		sub.ChargingData = append(sub.ChargingData, db.ChargingDataEntry{
+			Doc:    doc,
+			Snssai: chargingData.Snssai,
+			Dnn:    chargingData.Dnn,
+			Filter: chargingData.Filter,
+			QosRef: chargingData.QosRef,
+			Quota:  chargingData.Quota,
+		})
+	}
+	return sub
 }
 
 // Put subscriber by IMSI(ueId) and PlmnID(servingPlmnId)
@@ -1901,7 +1591,7 @@ func PutSubscriberByID(c *gin.Context) {
 
 	// modify a gpsi-supi map
 	gpsi := getMsisdn(toBsonM(subsData.AccessAndMobilitySubscriptionData)["gpsis"])
-	if !validate(ueId, gpsi) {
+	if !validate(c.Request.Context(), ueId, gpsi) {
 		logger.ProcLog.Errorf("duplicate gpsi: %v", gpsi)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"cause": "duplicate gpsi",
@@ -1910,9 +1600,9 @@ func PutSubscriberByID(c *gin.Context) {
 	}
 
 	logger.ProcLog.Infof("PutSubscriberByID gpsi: %+v", gpsi)
-	identityDataOperation(ueId, gpsi, "put")
+	identityDataOperation(c.Request.Context(), ueId, gpsi, "put")
 
-	dbOperation(ueId, servingPlmnId, "put", &subsData, nil, writeClaims, false)
+	dbOperation(c.Request.Context(), ueId, servingPlmnId, "put", &subsData, nil, writeClaims, false)
 	c.Status(http.StatusNoContent)
 }
 
@@ -1939,7 +1629,7 @@ func PatchSubscriberByID(c *gin.Context) {
 	}
 
 	ueId := c.Param("ueId")
-	supi := gpsiToSupi(ueId)
+	supi := gpsiToSupi(c.Request.Context(), ueId)
 	servingPlmnId := c.Param("servingPlmnId")
 	// checking whether gpsi is successfully transformed to supi or not
 	if supi == "" {
@@ -1949,9 +1639,6 @@ func PatchSubscriberByID(c *gin.Context) {
 		})
 		return
 	}
-	filterUeIdOnly := bson.M{"ueId": supi}
-	filter := bson.M{"ueId": supi, "servingPlmnId": servingPlmnId}
-
 	amData, ok := requireSubscriberAccess(c, supi, servingPlmnId)
 	if !ok {
 		return
@@ -1963,8 +1650,11 @@ func PatchSubscriberByID(c *gin.Context) {
 		return
 	}
 	smPolicyDataBsonM := toBsonM(subsData.SmPolicyData)
-	if subsData.SmPolicyData.SmPolicySnssaiData != nil {
-		stored, err := mongoapi.RestfulAPIGetOne(smPolicyDataColl, filterUeIdOnly)
+	// With S-NSSAI entries the whole merged policy is written back (PutOne)
+	// to drop old key aliases; otherwise it is merge-patched like the rest.
+	replaceSmPolicy := subsData.SmPolicyData.SmPolicySnssaiData != nil
+	if replaceSmPolicy {
+		stored, err := orNil(dbOp().GetSmPolicyData(c.Request.Context(), supi))
 		if err != nil {
 			logger.ProcLog.Errorf("Read SM policy before patch: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{})
@@ -1978,92 +1668,31 @@ func PatchSubscriberByID(c *gin.Context) {
 		}
 		smPolicyDataBsonM = patch
 	}
-	smPolicyDataBsonM["ueId"] = supi
 
 	tenantId, _ := subscriberTenantID(amData)
-
-	webAuthSubsBsonM := toBsonM(subsData.WebAuthenticationSubscription)
-	webAuthSubsBsonM["ueId"] = supi
 
 	authSubs, errModels := WebAuthSubToModels(subsData.WebAuthenticationSubscription)
 	if errModels != nil {
 		logger.ProcLog.Errorf("WebAuthSubToModels err: %+v", errModels)
 	}
-	authSubsBsonM := toBsonM(authSubs)
-	authSubsBsonM["ueId"] = supi
-	if tenantId != "" {
-		webAuthSubsBsonM["tenantId"] = tenantId
-		authSubsBsonM["tenantId"] = tenantId
-	}
 
-	amDataBsonM := toBsonM(subsData.AccessAndMobilitySubscriptionData)
-	amDataBsonM["ueId"] = supi
-	amDataBsonM["servingPlmnId"] = servingPlmnId
-	if tenantId != "" {
-		amDataBsonM["tenantId"] = tenantId
+	patch := &db.SubscriberPatch{
+		SubscriberKey:                 db.SubscriberKey{UeId: supi, ServingPlmnId: servingPlmnId},
+		TenantId:                      tenantId,
+		WebAuthenticationSubscription: toBsonM(subsData.WebAuthenticationSubscription),
+		AuthenticationSubscription:    toBsonM(authSubs),
+		AmData:                        toBsonM(subsData.AccessAndMobilitySubscriptionData),
+		SmData:                        make([]db.Document, 0, len(subsData.SessionManagementSubscriptionData)),
+		SmfSelectionData:              toBsonM(subsData.SmfSelectionSubscriptionData),
+		AmPolicyData:                  toBsonM(subsData.AmPolicyData),
+		SmPolicyData:                  smPolicyDataBsonM,
+		ReplaceSmPolicyData:           replaceSmPolicy,
 	}
-
-	smDataBsonA := make([]interface{}, 0, len(subsData.SessionManagementSubscriptionData))
 	for _, data := range subsData.SessionManagementSubscriptionData {
-		smDataBsonM := toBsonM(data)
-		smDataBsonM["ueId"] = supi
-		smDataBsonM["servingPlmnId"] = servingPlmnId
-		smDataBsonA = append(smDataBsonA, smDataBsonM)
+		patch.SmData = append(patch.SmData, toBsonM(data))
 	}
 
-	// Replace all data with new one
-	if err := mongoapi.RestfulAPIDeleteMany(smDataColl, filter); err != nil {
-		logger.ProcLog.Errorf("PatchSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	if len(smDataBsonA) > 0 {
-		if err := mongoapi.RestfulAPIPostMany(smDataColl, filter, smDataBsonA); err != nil {
-			logger.ProcLog.Errorf("PatchSubscriberByID err: %+v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{})
-			return
-		}
-	}
-
-	smfSelSubsBsonM := toBsonM(subsData.SmfSelectionSubscriptionData)
-	smfSelSubsBsonM["ueId"] = supi
-	smfSelSubsBsonM["servingPlmnId"] = servingPlmnId
-	amPolicyDataBsonM := toBsonM(subsData.AmPolicyData)
-	amPolicyDataBsonM["ueId"] = supi
-
-	if err := mongoapi.RestfulAPIMergePatch(authWebSubsDataColl, filterUeIdOnly, webAuthSubsBsonM); err != nil {
-		logger.ProcLog.Errorf("PatchSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	if err := mongoapi.RestfulAPIMergePatch(authSubsDataColl, filterUeIdOnly, authSubsBsonM); err != nil {
-		logger.ProcLog.Errorf("PatchSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	if err := mongoapi.RestfulAPIMergePatch(amDataColl, filter, amDataBsonM); err != nil {
-		logger.ProcLog.Errorf("PatchSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	if err := mongoapi.RestfulAPIMergePatch(smfSelDataColl, filter, smfSelSubsBsonM); err != nil {
-		logger.ProcLog.Errorf("PatchSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	if err := mongoapi.RestfulAPIMergePatch(amPolicyDataColl, filterUeIdOnly, amPolicyDataBsonM); err != nil {
-		logger.ProcLog.Errorf("PatchSubscriberByID err: %+v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{})
-		return
-	}
-	var smPolicyErr error
-	if subsData.SmPolicyData.SmPolicySnssaiData != nil {
-		// Set the complete, merged policy map atomically to remove old aliases.
-		_, smPolicyErr = mongoapi.RestfulAPIPutOne(smPolicyDataColl, filterUeIdOnly, smPolicyDataBsonM)
-	} else {
-		smPolicyErr = mongoapi.RestfulAPIMergePatch(smPolicyDataColl, filterUeIdOnly, smPolicyDataBsonM)
-	}
-	if err := smPolicyErr; err != nil {
+	if err := dbOp().PatchSubscriber(c.Request.Context(), patch); err != nil {
 		logger.ProcLog.Errorf("PatchSubscriberByID err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
 		return
@@ -2103,7 +1732,7 @@ func DeleteSubscriberByID(c *gin.Context) {
 	}
 
 	ueId := c.Param("ueId")
-	supi := gpsiToSupi(ueId)
+	supi := gpsiToSupi(c.Request.Context(), ueId)
 	servingPlmnId := c.Param("servingPlmnId")
 	// checking whether supi is successfully transformed to supi or not
 	if supi == "" {
@@ -2118,7 +1747,7 @@ func DeleteSubscriberByID(c *gin.Context) {
 		return
 	}
 
-	dbOperation(supi, servingPlmnId, "delete", nil, nil, claims, false)
+	dbOperation(c.Request.Context(), supi, servingPlmnId, "delete", nil, nil, claims, false)
 
 	CdrFilePath := "/tmp/webconsole/"
 	removeCdrFile(CdrFilePath)
@@ -2165,7 +1794,7 @@ func DeleteMultipleSubscribers(c *gin.Context) {
 		}
 	}
 
-	dbOperation("", "", "delete", nil, subsDatas, claims, true)
+	dbOperation(c.Request.Context(), "", "", "delete", nil, subsDatas, claims, true)
 
 	c.Status(http.StatusNoContent)
 }
@@ -2347,7 +1976,7 @@ func sendResponseToClientFilterTenantSingle(c *gin.Context, response *http.Respo
 	}
 
 	// Point query instead of loading all tenant rows (avoids O(N) scan).
-	amData, err := mongoapi.RestfulAPIGetOne(amDataColl, bson.M{"tenantId": tenantId, "ueId": supi})
+	amData, err := orNil(dbOp().GetAmDataByTenant(c.Request.Context(), tenantId, supi))
 	if err != nil {
 		logger.ProcLog.Errorf("sendResponseToClientFilterTenantSingle err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{})
@@ -2395,13 +2024,12 @@ func ChangePasswordInfo(c *gin.Context) {
 		return
 	}
 
-	filter := bson.M{"tenantId": tenantId, "userId": userId}
-	userDataInterface, err := mongoapi.RestfulAPIGetOne(userDataColl, filter)
+	userDataInterface, err := orNil(dbOp().GetUser(c.Request.Context(), tenantId, userId))
 	if err != nil {
 		logger.ProcLog.Errorf("ChangePassword err: %+v", err)
 	}
 	if len(userDataInterface) == 0 {
-		c.JSON(http.StatusNotFound, bson.M{})
+		c.JSON(http.StatusNotFound, gin.H{})
 		return
 	}
 
@@ -2420,7 +2048,7 @@ func ChangePasswordInfo(c *gin.Context) {
 	}
 
 	userBsonM := toBsonM(userData)
-	if _, err_put := mongoapi.RestfulAPIPost(userDataColl, filter, userBsonM); err_put != nil {
+	if err_put := dbOp().PutUser(c.Request.Context(), tenantId, userId, userBsonM); err_put != nil {
 		logger.ProcLog.Errorf("PutUserByID err: %+v", err_put)
 	}
 
@@ -2439,7 +2067,7 @@ func DeleteProfile(c *gin.Context) {
 	logger.ProcLog.Infoln("Delete One Profile Data")
 
 	profileName := c.Param("profileName")
-	pf, err := mongoapi.RestfulAPIGetOne(profileDataColl, bson.M{"profileName": profileName})
+	pf, err := orNil(dbOp().GetProfile(c.Request.Context(), profileName))
 	if err != nil {
 		logger.ProcLog.Errorf("DeleteProfile err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
@@ -2450,7 +2078,7 @@ func DeleteProfile(c *gin.Context) {
 		return
 	}
 
-	if err = dbProfileOperation(profileName, "delete", nil, nil, false); err != nil {
+	if err = dbProfileOperation(c.Request.Context(), profileName, "delete", nil, nil, false); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
 		return
 	}
@@ -2470,7 +2098,7 @@ func DeleteMultipleProfiles(c *gin.Context) {
 		return
 	}
 
-	if err := dbProfileOperation("", "delete", nil, profileDatas, true); err != nil {
+	if err := dbProfileOperation(c.Request.Context(), "", "delete", nil, profileDatas, true); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
 		return
 	}
@@ -2484,7 +2112,7 @@ func GetProfiles(c *gin.Context) {
 	logger.ProcLog.Infoln("Get All Profiles List")
 
 	pfs := make([]string, 0)
-	profileList, err := mongoapi.RestfulAPIGetMany(profileDataColl, bson.M{})
+	profileList, err := dbOp().ListProfiles(c.Request.Context())
 	if err != nil {
 		logger.ProcLog.Errorf("GetProfiles err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
@@ -2505,7 +2133,7 @@ func GetProfile(c *gin.Context) {
 
 	profileName := c.Param("profileName")
 
-	profile, err := mongoapi.RestfulAPIGetOne(profileDataColl, bson.M{"profileName": profileName})
+	profile, err := orNil(dbOp().GetProfile(c.Request.Context(), profileName))
 	if err != nil {
 		logger.ProcLog.Errorf("GetProfile err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
@@ -2533,7 +2161,7 @@ func PostProfile(c *gin.Context) {
 		return
 	}
 
-	tenantData, err := mongoapi.RestfulAPIGetOne(tenantDataColl, bson.M{"tenantName": "admin"})
+	tenantData, err := orNil(dbOp().GetTenantByName(c.Request.Context(), "admin"))
 	if err != nil {
 		logger.ProcLog.Errorf("GetProfile err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
@@ -2541,7 +2169,7 @@ func PostProfile(c *gin.Context) {
 	}
 	profile.TenantId = tenantData["tenantId"].(string)
 
-	pf, err := mongoapi.RestfulAPIGetOne(profileDataColl, bson.M{"profileName": profile.ProfileName})
+	pf, err := orNil(dbOp().GetProfile(c.Request.Context(), profile.ProfileName))
 	if err != nil {
 		logger.ProcLog.Errorf("GetProfile err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
@@ -2553,7 +2181,7 @@ func PostProfile(c *gin.Context) {
 	}
 
 	logger.ProcLog.Infof("PostProfile: %+v", profile.ProfileName)
-	if err = dbProfileOperation(profile.ProfileName, "post", &profile, nil, false); err != nil {
+	if err = dbProfileOperation(c.Request.Context(), profile.ProfileName, "post", &profile, nil, false); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
 		return
 	}
@@ -2574,7 +2202,7 @@ func PutProfile(c *gin.Context) {
 		return
 	}
 
-	pf, err := mongoapi.RestfulAPIGetOne(profileDataColl, bson.M{"profileName": profile.ProfileName})
+	pf, err := orNil(dbOp().GetProfile(c.Request.Context(), profile.ProfileName))
 	if err != nil {
 		logger.ProcLog.Errorf("PutProfile err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
@@ -2585,7 +2213,7 @@ func PutProfile(c *gin.Context) {
 		return
 	}
 
-	tenantData, err := mongoapi.RestfulAPIGetOne(tenantDataColl, bson.M{"tenantName": "admin"})
+	tenantData, err := orNil(dbOp().GetTenantByName(c.Request.Context(), "admin"))
 	if err != nil {
 		logger.ProcLog.Errorf("GetProfile err: %+v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
@@ -2594,7 +2222,7 @@ func PutProfile(c *gin.Context) {
 	profile.TenantId = tenantData["tenantId"].(string)
 
 	logger.ProcLog.Infof("PutProfile: %+v", profile.ProfileName)
-	if err = dbProfileOperation(profileName, "put", &profile, nil, false); err != nil {
+	if err = dbProfileOperation(c.Request.Context(), profileName, "put", &profile, nil, false); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"cause": err.Error()})
 		return
 	}
@@ -2602,52 +2230,36 @@ func PutProfile(c *gin.Context) {
 }
 
 func dbProfileOperation(
+	ctx context.Context,
 	profileName string,
 	method string,
 	profile *Profile,
 	profileDatas []*Profile,
 	multiple bool,
 ) (err error) {
-	err = nil
-	filter := bson.M{"profileName": profileName}
-
-	// Replace all data with new one
 	switch method {
 	case "put":
-		if err = mongoapi.RestfulAPIDeleteOne(profileDataColl, filter); err != nil {
-			logger.ProcLog.Errorf("DeleteProfile err: %+v", err)
+		if err = dbOp().ReplaceProfile(ctx, profileName, toBsonM(profile)); err != nil {
+			logger.ProcLog.Errorf("PutProfile err: %+v", err)
+		}
+	case "post":
+		if err = dbOp().PutProfile(ctx, profileName, toBsonM(profile)); err != nil {
+			logger.ProcLog.Errorf("PostProfile err: %+v", err)
 		}
 	case "delete":
 		if multiple {
-			multipleFilterConditions := []bson.M{}
+			names := make([]string, 0, len(profileDatas))
 			for _, profileData := range profileDatas {
-				multipleFilterConditions = append(multipleFilterConditions, bson.M{
-					"profileName": profileData.ProfileName,
-				})
+				names = append(names, profileData.ProfileName)
 			}
-			multipleFilter := bson.M{"$or": multipleFilterConditions}
-			if err = mongoapi.RestfulAPIDeleteMany(profileDataColl, multipleFilter); err != nil {
+			if err = dbOp().DeleteProfiles(ctx, names); err != nil {
 				logger.ProcLog.Errorf("DeleteMultipleProfiles err: %+v", err)
 			}
 		} else {
-			if err = mongoapi.RestfulAPIDeleteOne(profileDataColl, filter); err != nil {
+			if err = dbOp().DeleteProfile(ctx, profileName); err != nil {
 				logger.ProcLog.Errorf("DeleteProfile err: %+v", err)
 			}
 		}
 	}
-
-	// Deal with error & early return
-	if err != nil {
-		return err
-	}
-
-	// Insert data
-	if method == "post" || method == "put" {
-		profileBsonM := toBsonM(profile)
-		if _, err = mongoapi.RestfulAPIPost(profileDataColl, filter, profileBsonM); err != nil {
-			logger.ProcLog.Errorf("PostProfile err: %+v", err)
-		}
-	}
-
 	return err
 }

@@ -9,11 +9,10 @@ import (
 	"sort"
 
 	"github.com/gin-gonic/gin"
-	"go.mongodb.org/mongo-driver/bson"
 
 	"github.com/free5gc/openapi/models"
 	smf_factory "github.com/free5gc/smf/pkg/factory"
-	"github.com/free5gc/util/mongoapi"
+	"github.com/free5gc/webconsole/backend/internal/db"
 	"github.com/free5gc/webconsole/backend/logger"
 	"github.com/free5gc/webconsole/backend/webui_context"
 )
@@ -29,8 +28,7 @@ type VerifyScope struct {
 var errInvalidStaticIP = errors.New("invalid static IPv4 address")
 
 const (
-	responseCause      = "cause"
-	singleNssaiSDField = "singleNssai.sd"
+	responseCause = "cause"
 )
 
 type staticIPPoolProvider func(models.Snssai, string) ([]netip.Prefix, error)
@@ -372,17 +370,15 @@ func checkIpCollisionFromDb(
 	c *gin.Context,
 	checkData VerifyScope,
 ) error {
-	smDataColl := "subscriptionData.provisionedData.smData"
-	filter := buildStaticIPCollisionFilter(checkData)
-	smDataDataInterface, mongo_err := mongoapi.RestfulAPIGetMany(smDataColl, filter)
-	if mongo_err != nil {
-		logger.ProcLog.Warningln(smDataColl, "mongo error: ", mongo_err)
+	smDataDataInterface, dbErr := dbOp().FindStaticIpCollision(c.Request.Context(), staticIPCollisionQuery(checkData))
+	if dbErr != nil {
+		logger.ProcLog.Warnf("FindStaticIpCollision db error: %+v", dbErr)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"ipaddr": checkData.Ipaddr,
 			"valid":  false,
-			"cause":  mongo_err.Error(),
+			"cause":  dbErr.Error(),
 		})
-		return mongo_err
+		return dbErr
 	}
 	var smDatas []models.Udm_SDM_SessionManagementSubscriptionData
 	if err := json.Unmarshal(sliceToByte(smDataDataInterface), &smDatas); err != nil {
@@ -409,18 +405,12 @@ func checkIpCollisionFromDb(
 	return nil
 }
 
-func buildStaticIPCollisionFilter(checkData VerifyScope) bson.M {
-	filter := bson.M{
-		"singleNssai.sst": int32(checkData.Sst),
-		"ueId":            bson.D{{Key: "$ne", Value: checkData.Supi}}, // not this UE
+// staticIPCollisionQuery selects smData of other UEs on the same slice
+// (the Mongo filter it maps to lives in internal/db/mongodb).
+func staticIPCollisionQuery(checkData VerifyScope) db.StaticIpQuery {
+	return db.StaticIpQuery{
+		ExcludeUeId: checkData.Supi,
+		Sst:         int32(checkData.Sst),
+		Sd:          checkData.Sd,
 	}
-	if checkData.Sd != "" {
-		filter[singleNssaiSDField] = checkData.Sd
-	} else {
-		filter["$or"] = bson.A{
-			bson.M{singleNssaiSDField: bson.M{"$exists": false}},
-			bson.M{singleNssaiSDField: ""},
-		}
-	}
-	return filter
 }

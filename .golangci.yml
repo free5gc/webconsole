@@ -21,6 +21,7 @@ linters:
   enable:
     - asciicheck
     - bodyclose
+    - depguard
     - dogsled
     - dupl
     - errcheck
@@ -57,6 +58,30 @@ linters:
           deny:
             - pkg: github.com/sirupsen/logrus
               desc: logging is allowed only by logutils.Log
+        db-abstraction:
+          # Only the MongoDB implementation of internal/db may talk to MongoDB;
+          # everything else goes through db.WebconsoleDbOperation.
+          list-mode: lax
+          files:
+            - $all
+            - "!**/internal/db/mongodb/**"
+            - "!$test"
+          deny:
+            - pkg: github.com/free5gc/util/mongoapi
+              desc: use internal/db (db.WebconsoleDbOperation); mongoapi is allowed only in internal/db/mongodb
+            - pkg: go.mongodb.org/mongo-driver
+              desc: use internal/db (db.WebconsoleDbOperation); the driver is allowed only in internal/db/mongodb
+        db-implementation:
+          # Business code and its tests never pick an implementation: dbfactory
+          # does, from the configuration. Tests use internal/db/mocks.
+          list-mode: lax
+          files:
+            - $all
+            - "!**/internal/db/dbfactory/**"
+            - "!**/internal/db/mongodb/**"
+          deny:
+            - pkg: github.com/free5gc/webconsole/backend/internal/db/mongodb
+              desc: create the database with internal/db/dbfactory; use internal/db/mocks in tests
     errcheck:
       check-type-assertions: false
       check-blank: true
@@ -129,6 +154,18 @@ linters:
       multi-func: false
   exclusions:
     generated: lax
+    rules:
+      # depguard used to be configured but not enabled, so the "main" rule
+      # was never checked. Enabling depguard for the db-abstraction rule woke
+      # it up; these files already imported logrus before that.
+      - linters:
+          - depguard
+        path: backend/(logger/logger|webui_service/webui_init)\.go
+        text: "list 'main'"
+      # dbtest is a shared test suite (not a _test.go file), so treat it like one.
+      - linters:
+          - mnd
+        path: backend/internal/db/dbtest/
     paths:
       - third_party$
       - builtin$
