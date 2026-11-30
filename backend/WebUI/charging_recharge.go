@@ -39,9 +39,14 @@ type chargingTemplateSnapshot struct {
 	quota  string
 }
 
+// chargingTemplateKey identifies a template across edits. A flow is identified
+// by its slice, DNN and filter: the frontend renumbers qosRef in flow order, so
+// adding or removing an earlier flow shifts qosRef of an unchanged flow.
 func chargingTemplateKey(snssai, dnn string, qosRef int, filter string) string {
 	if dnn == "" || filter == "" {
 		dnn, filter = "", ""
+	} else {
+		qosRef = 0
 	}
 	return fmt.Sprintf(chargingTemplateKeys, snssai, dnn, qosRef, filter)
 }
@@ -111,11 +116,16 @@ func rechargeActiveSessions(
 		}
 		sessionFilter := bson.M{
 			"ueId": ueId, "servingPlmnId": servingPlmnId,
-			"snssai": data.Snssai, "dnn": dnn, "filter": flowFilter, "qosRef": data.QosRef,
+			"snssai": data.Snssai, "dnn": dnn, "filter": flowFilter,
 			"ratingGroup": bson.M{"$ne": nil},
 		}
-		if data.QosRef == 0 {
-			sessionFilter["qosRef"] = bson.M{"$in": bson.A{nil, 0}}
+		// Session copies keep the qosRef of the template they were made from,
+		// which may differ from the renumbered one; match flows without it.
+		if flowFilter == "" {
+			sessionFilter["qosRef"] = data.QosRef
+			if data.QosRef == 0 {
+				sessionFilter["qosRef"] = bson.M{"$in": bson.A{nil, 0}}
+			}
 		}
 		sessions, err := findChargedSessions(sessionFilter)
 		if err != nil {
@@ -225,7 +235,8 @@ func putRecharge(
 	if err = bindToken(req, tokenCtx); err != nil {
 		return err
 	}
-	rsp, err := http.DefaultClient.Do(req)
+	// Use the SBI client: CHF may serve https with a self-signed certificate.
+	rsp, err := httpsClient.Do(req)
 	if err != nil {
 		return err
 	}
