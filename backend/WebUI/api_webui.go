@@ -1572,6 +1572,10 @@ func dbOperation(
 	filterUeIdOnly := bson.M{"ueId": ueId}
 	filter := bson.M{"ueId": ueId, "servingPlmnId": servingPlmnId}
 	chargingTemplateFilter := bson.M{"ueId": ueId, "servingPlmnId": servingPlmnId, "ratingGroup": nil}
+	var previousTemplates map[string]chargingTemplateSnapshot
+	if method == "post" || method == "put" {
+		previousTemplates = snapshotChargingTemplates(ueId, servingPlmnId)
+	}
 
 	// Replace all data with new one
 	switch method {
@@ -1799,6 +1803,7 @@ func dbOperation(
 					logger.ProcLog.Errorf("Write subscriber charging template: %v", err)
 				}
 			}
+			rechargeActiveSessions(ueId, servingPlmnId, previousTemplates, subsData.ChargingDatas)
 		}
 
 		if _, err := mongoapi.RestfulAPIPutOne(authWebSubsDataColl, filterUeIdOnly, webAuthSubsBsonM); err != nil {

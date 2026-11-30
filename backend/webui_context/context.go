@@ -264,3 +264,8 @@ func (c *WEBUIContext) RequestBindToken(req *http.Request, ctx context.Context) 
 	}
 	return nil
 }
+
+// GetNfServiceApiRoot returns the API root of serviceName in nfProfile, or "".
+func GetNfServiceApiRoot(nfProfile *models.Nrf_NFDisc_NFProfile, serviceName models.Nrf_NFMgmt_ServiceName) string {
+	return getNfOamUri(nfProfile, serviceName)
+}
