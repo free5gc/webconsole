@@ -12,11 +12,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
+	"go.uber.org/mock/gomock"
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/free5gc/util/mongoapi"
+	"github.com/free5gc/webconsole/backend/internal/db"
+	"github.com/free5gc/webconsole/backend/internal/db/mocks"
+	"github.com/free5gc/webconsole/backend/webui_context"
 )
 
 func TestChangePasswordInfo(t *testing.T) {
@@ -25,23 +26,17 @@ func TestChangePasswordInfo(t *testing.T) {
 		userID   = "user-a"
 		email    = "a@example.com"
 		password = "new-password"
-		database = "change_password_test"
 	)
 
-	oldKey, oldClient := jwtKey, mongoapi.Client
+	self := webui_context.GetSelf()
+	oldKey, oldDB := jwtKey, self.DB
 	jwtKey = "change-password-test-key"
-	// Set the database name without connecting to a real MongoDB server.
-	mongoapi.Client = nil
-	require.NoError(t, mongoapi.SetMongoDB(database, "mongodb://localhost:27017"))
-	client := mongoapi.Client
 	t.Cleanup(func() {
-		jwtKey, mongoapi.Client = oldKey, oldClient
-		require.NoError(t, client.Disconnect(context.Background()))
+		jwtKey, self.DB = oldKey, oldDB
 	})
 
 	router := gin.New()
 	AddService(router)
-	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
 	tests := []struct {
 		name       string
 		subject    interface{}
@@ -73,21 +68,27 @@ func TestChangePasswordInfo(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		mt.Run(tt.name, func(mt *mtest.T) {
-			mongoapi.Client = mt.Client
-			user := bson.D{
-				{Key: "tenantId", Value: tenantID},
-				{Key: "userId", Value: userID},
-				{Key: "email", Value: email},
-				{Key: "encryptedPassword", Value: "old-hash"},
-			}
-			if tt.wantStatus == http.StatusOK {
-				// The handler reads the user, then RestfulAPIPost checks existence before updating.
-				response := mtest.CreateCursorResponse(0, database+"."+userDataColl, mtest.FirstBatch, user)
-				mt.AddMockResponses(response, response,
-					mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}, bson.E{Key: "nModified", Value: 1}))
-			} else if tt.missing {
-				mt.AddMockResponses(mtest.CreateCursorResponse(0, database+"."+userDataColl, mtest.FirstBatch))
+		t.Run(tt.name, func(t *testing.T) {
+			// Unexpected calls fail the test: unauthorized requests must not
+			// access the database, and a missing user must not cause a write.
+			store := mocks.NewMockWebconsoleDbOperation(gomock.NewController(t))
+			self.DB = store
+
+			var written db.Document
+			switch {
+			case tt.missing:
+				store.EXPECT().GetUser(gomock.Any(), tenantID, userID).Return(nil, db.ErrNotFound)
+			case tt.wantStatus == http.StatusOK:
+				store.EXPECT().GetUser(gomock.Any(), tenantID, userID).Return(db.Document{
+					"tenantId": tenantID, "userId": userID,
+					"email": email, "encryptedPassword": "old-hash",
+				}, nil)
+				// Only the token owner's record may be updated, whatever the body says.
+				store.EXPECT().PutUser(gomock.Any(), tenantID, userID, gomock.Any()).
+					DoAndReturn(func(_ context.Context, _, _ string, user db.Document) error {
+						written = user
+						return nil
+					})
 			}
 
 			body := tt.body
@@ -103,50 +104,25 @@ func TestChangePasswordInfo(t *testing.T) {
 					claims["sub"] = tt.subject
 				}
 				token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(jwtKey))
-				require.NoError(mt, err)
+				require.NoError(t, err)
 				req.Header.Set("Token", token)
 			}
 			recorder := httptest.NewRecorder()
 			router.ServeHTTP(recorder, req)
-			require.Equal(mt, tt.wantStatus, recorder.Code, recorder.Body.String())
-
-			events := mt.GetAllStartedEvents()
-			if tt.wantStatus == http.StatusUnauthorized {
-				require.Empty(mt, events, "unauthorized requests must not access the database")
-				return
-			}
-			wantFilter := bson.M{"tenantId": tenantID, "userId": userID}
-			for _, event := range events {
-				if event.CommandName == "find" {
-					require.Equal(mt, userDataColl, event.Command.Lookup("find").StringValue())
-					var filter bson.M
-					require.NoError(mt, bson.Unmarshal(event.Command.Lookup("filter").Document(), &filter))
-					require.Equal(mt, wantFilter, filter)
-				}
-			}
-			if tt.missing {
-				require.Len(mt, events, 1, "a missing user must not cause a write")
+			require.Equal(t, tt.wantStatus, recorder.Code, recorder.Body.String())
+			if tt.wantStatus != http.StatusOK {
 				return
 			}
 
-			require.Len(mt, events, 3)
-			require.Equal(mt, "update", events[2].CommandName)
-			require.Equal(mt, userDataColl, events[2].Command.Lookup("update").StringValue())
-			update := events[2].Command.Lookup("updates").Array().Index(0).Value().Document()
-			var filter bson.M
-			require.NoError(mt, bson.Unmarshal(update.Lookup("q").Document(), &filter))
-			require.Equal(mt, wantFilter, filter, "only the token owner's password may be updated")
-			var written bson.M
-			require.NoError(mt, bson.Unmarshal(update.Lookup("u").Document().Lookup("$set").Document(), &written))
-			require.Equal(mt, userID, written["userId"])
-			require.Equal(mt, tenantID, written["tenantId"])
-			require.Equal(mt, email, written["email"])
+			require.Equal(t, userID, written["userId"])
+			require.Equal(t, tenantID, written["tenantId"])
+			require.Equal(t, email, written["email"])
 			hash, ok := written["encryptedPassword"].(string)
-			require.True(mt, ok)
-			require.NoError(mt, bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)))
+			require.True(t, ok)
+			require.NoError(t, bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)))
 			var returned User
-			require.NoError(mt, json.Unmarshal(recorder.Body.Bytes(), &returned))
-			require.Equal(mt, userID, returned.UserId)
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &returned))
+			require.Equal(t, userID, returned.UserId)
 		})
 	}
 }

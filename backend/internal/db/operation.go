@@ -1,0 +1,126 @@
+package db
+
+//go:generate mockgen -source=operation.go -destination=mocks/mock_db.go -package=mocks
+
+import "context"
+
+// WebconsoleDbOperation is every database operation webconsole performs.
+//
+// Rules (free5GC DB abstraction plan, section 3.2):
+//   - no database-specific type in any signature;
+//   - Get* return ErrNotFound when nothing matches (GetSubscriber excepted);
+//   - Document values passed in are not modified; nil is an empty document;
+//   - methods that write several records keep going after a failed write
+//     and return all failures joined (errors.Join), exactly like the code they
+//     replace, unless their comment says they stop at the first error.
+type WebconsoleDbOperation interface {
+	WebconsoleSubscriberOperation
+	WebconsoleChargingOperation
+	WebconsoleTenantUserOperation
+	WebconsoleProfileOperation
+
+	// Close releases the connection. A new implementation can be created
+	// afterwards in the same process.
+	Close(ctx context.Context) error
+}
+
+// WebconsoleSubscriberOperation covers the 11 subscriber collections.
+type WebconsoleSubscriberOperation interface {
+	// ListSubscribers returns every amData record with the
+	// webAuthenticationSubscription of the same ueId. Stops at the first error.
+	ListSubscribers(ctx context.Context) ([]SubscriberListEntry, error)
+	// GetSubscriber reads all records of one subscriber except amData.
+	// Missing records are left nil (documents) or empty (lists); it never
+	// returns ErrNotFound, callers check amData first. Stops at the first error.
+	GetSubscriber(ctx context.Context, key SubscriberKey) (*SubscriberData, error)
+	// GetWebAuthenticationSubscription is used to detect an existing ueId.
+	GetWebAuthenticationSubscription(ctx context.Context, ueId string) (Document, error)
+	// GetSmPolicyData returns the policyData.ues.smData record of ueId; PATCH
+	// reads it to merge S-NSSAI entries before writing.
+	GetSmPolicyData(ctx context.Context, ueId string) (Document, error)
+
+	// CreateSubscriber writes a subscriber. Like the code it replaces, it
+	// upserts: an existing subscriber is overwritten, not rejected.
+	CreateSubscriber(ctx context.Context, sub *SubscriberWrite) ([]RechargeEvent, error)
+	// ReplaceSubscriber removes the flow rules, QoS flows and charging data of
+	// the subscriber, then writes it like CreateSubscriber.
+	//
+	// Known issue, kept from before the abstraction: the charging data is
+	// deleted before the previous ratingGroup is looked up, so Replace never
+	// finds one. It returns no RechargeEvent and the stored records lose the
+	// ratingGroup PCF assigned. See TestRechargeEvent in internal/db/mongodb.
+	ReplaceSubscriber(ctx context.Context, sub *SubscriberWrite) ([]RechargeEvent, error)
+	// PatchSubscriber stops at the first error.
+	PatchSubscriber(ctx context.Context, patch *SubscriberPatch) error
+	// DeleteSubscriber deletes one subscriber from the 11 collections.
+	DeleteSubscriber(ctx context.Context, key SubscriberKey, scope TenantScope) error
+	// DeleteSubscribers deletes several subscribers with one query per
+	// collection. An empty list deletes nothing.
+	DeleteSubscribers(ctx context.Context, keys []SubscriberKey, scope TenantScope) error
+
+	// GetAmData returns the amData of ueId + servingPlmnId.
+	GetAmData(ctx context.Context, key SubscriberKey) (Document, error)
+	// GetAmDataByTenant returns the amData of ueId if it belongs to tenantId.
+	GetAmDataByTenant(ctx context.Context, tenantId, ueId string) (Document, error)
+	// ListAmDataByTenant returns every amData record of tenantId.
+	ListAmDataByTenant(ctx context.Context, tenantId string) ([]Document, error)
+
+	// GetIdentityByGpsi returns the identityData record mapping gpsi to ueId.
+	GetIdentityByGpsi(ctx context.Context, gpsi string) (Document, error)
+	// PutIdentityData upserts the gpsi of ueId.
+	PutIdentityData(ctx context.Context, ueId, gpsi string) error
+	// DeleteIdentityData removes the identityData record of ueId.
+	DeleteIdentityData(ctx context.Context, ueId string) error
+
+	// FindStaticIpCollision returns smData records of other UEs on the slice.
+	FindStaticIpCollision(ctx context.Context, q StaticIpQuery) ([]Document, error)
+}
+
+// WebconsoleChargingOperation covers reads of policyData.ues.chargingData
+// (written by CreateSubscriber / ReplaceSubscriber, PCF and CHF).
+type WebconsoleChargingOperation interface {
+	// ListChargingData returns the records of chargingMethod that have no
+	// ratingGroup yet (field missing or null).
+	ListChargingData(ctx context.Context, chargingMethod string) ([]Document, error)
+	// GetChargingDataByRatingGroup returns the record of ueId + ratingGroup.
+	GetChargingDataByRatingGroup(ctx context.Context, ueId string, ratingGroup int64) (Document, error)
+}
+
+// WebconsoleTenantUserOperation covers tenantData and userData.
+type WebconsoleTenantUserOperation interface {
+	ListTenants(ctx context.Context) ([]Document, error)
+	GetTenant(ctx context.Context, tenantId string) (Document, error)
+	GetTenantByName(ctx context.Context, tenantName string) (Document, error)
+	// PutTenant upserts the tenant of tenantId.
+	PutTenant(ctx context.Context, tenantId string, tenant Document) error
+	// DeleteTenant deletes the amData and users of the tenant, then the tenant.
+	// Stops at the first error.
+	DeleteTenant(ctx context.Context, tenantId string) error
+
+	ListUsers(ctx context.Context, tenantId string) ([]Document, error)
+	GetUser(ctx context.Context, tenantId, userId string) (Document, error)
+	GetUserByEmail(ctx context.Context, email string) (Document, error)
+	// PutUser upserts the user of tenantId + userId.
+	PutUser(ctx context.Context, tenantId, userId string, user Document) error
+	DeleteUser(ctx context.Context, tenantId, userId string) error
+
+	// EnsureAdmin removes any existing "admin" tenant and "admin" user, then
+	// stores tenant and user. The stored user gets the tenantId of the stored
+	// tenant.
+	EnsureAdmin(ctx context.Context, tenant, user Document) error
+}
+
+// WebconsoleProfileOperation covers profileData.
+type WebconsoleProfileOperation interface {
+	ListProfiles(ctx context.Context) ([]Document, error)
+	GetProfile(ctx context.Context, profileName string) (Document, error)
+	// PutProfile upserts profile under profileName.
+	PutProfile(ctx context.Context, profileName string, profile Document) error
+	// ReplaceProfile deletes profileName, then stores profile.
+	// If the delete fails, nothing is stored.
+	ReplaceProfile(ctx context.Context, profileName string, profile Document) error
+	DeleteProfile(ctx context.Context, profileName string) error
+	// DeleteProfiles deletes the profiles in one query. An empty list is an
+	// error (the API has always answered it with 500).
+	DeleteProfiles(ctx context.Context, profileNames []string) error
+}

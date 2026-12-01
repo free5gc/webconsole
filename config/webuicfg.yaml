@@ -3,9 +3,11 @@ info:
   description: WebUI initial local configuration
 
 configuration:
-  mongodb: # the mongodb connected by this webui
-    name: free5gc # name of the mongodb
-    url: mongodb://localhost:27017 # a valid URL of the mongodb
+  db: # the database used by this webui
+    type: mongodb # only mongodb is supported
+    mongodb:
+      name: free5gc # name of the mongodb
+      url: mongodb://localhost:27017 # a valid URL of the mongodb
   nrfUri: http://127.0.0.10:8000 # a valid URI of NRF
   nrfCertPem: cert/nrf.pem # NRF Certificate, required when the NRF enables OAuth2
   webServer:
