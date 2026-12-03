@@ -138,9 +138,7 @@ func (context *WEBUIContext) NfProfileAlreadyExists(nfProfile *models.Nrf_NFDisc
 
 // getNfOamUri returns the API root of the OAM service in nfProfile, or "".
 func getNfOamUri(nfProfile *models.Nrf_NFDisc_NFProfile, serviceName models.Nrf_NFMgmt_ServiceName) string {
-	// NFs that still register a full URL as apiPrefix remain reachable.
-	uri, err := serviceuri.ResolveNFServiceURI(nfProfile, serviceName,
-		serviceuri.Options{AllowLegacyAbsoluteAPIPrefix: true})
+	uri, err := serviceuri.ResolveNFServiceURI(nfProfile, serviceName, serviceuri.Options{})
 	if err != nil {
 		logger.CtxLog.Warnf("NF service %s API root resolution failed: %v", serviceName, err)
 		return ""
@@ -263,4 +261,9 @@ func (c *WEBUIContext) RequestBindToken(req *http.Request, ctx context.Context) 
 		latestToken.SetAuthHeader(req)
 	}
 	return nil
+}
+
+// GetNfServiceApiRoot returns the API root of serviceName in nfProfile, or "".
+func GetNfServiceApiRoot(nfProfile *models.Nrf_NFDisc_NFProfile, serviceName models.Nrf_NFMgmt_ServiceName) string {
+	return getNfOamUri(nfProfile, serviceName)
 }
