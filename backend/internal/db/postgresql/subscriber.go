@@ -3,6 +3,7 @@ package postgresql
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 
@@ -42,9 +43,13 @@ const (
 	owner      = "doc ->> 'ueId' = $1 AND doc ->> 'servingPlmnId' = $2"
 	owners     = "(doc ->> 'ueId', doc ->> 'servingPlmnId') IN (SELECT * FROM unnest($1::text[], $2::text[]))"
 	isTemplate = " AND doc ->> 'ratingGroup' IS NULL"
-	// templateKey is the key MongoDB's chargingData upsert uses.
+	// templateKey is the key MongoDB's chargingData upsert uses, except that a
+	// missing qosRef matches qosRef 0, as in PCF's template lookup: webconsole's
+	// model omits qosRef 0 (slice-level charging), and MongoDB's {qosRef: 0}
+	// filter never matches such a record, so writing it again adds a copy.
 	templateKey = owner + " AND doc ->> 'snssai' = $3 AND doc ->> 'dnn' = $4" +
-		" AND doc -> 'qosRef' = to_jsonb($5::integer) AND doc ->> 'filter' = $6" + isTemplate
+		" AND (doc -> 'qosRef' = to_jsonb($5::integer) OR ($5::integer = 0 AND doc -> 'qosRef' IS NULL))" +
+		" AND doc ->> 'filter' = $6" + isTemplate
 )
 
 func ueFields(ueId, tenantId string) db.Document {
@@ -61,15 +66,25 @@ func keyFields(k db.SubscriberKey, tenantId string) db.Document {
 	return f
 }
 
-// lockSubscriber serializes writes of one subscriber, even before any of its
-// rows exists.
-func lockSubscriber(ctx context.Context, tx pgx.Tx, k db.SubscriberKey) error {
-	key, err := json.Marshal([]string{"webconsole subscriber", k.UeId, k.ServingPlmnId})
-	if err != nil {
-		return err
+// lockUes serializes the writes and deletes of these UEs, even before any of
+// their rows exists. Every method that writes or deletes several tables of a
+// subscriber takes it first, so the order in which it then locks rows does not
+// matter. The lock is per UE, not per (UE, PLMN): web authentication,
+// authentication, policy and identity data are per UE. The UEs are locked in
+// sorted order, so two calls that lock several UEs cannot deadlock.
+func lockUes(ctx context.Context, tx pgx.Tx, ueIds ...string) error {
+	sorted := slices.Clone(ueIds)
+	slices.Sort(sorted)
+	for _, ue := range slices.Compact(sorted) {
+		key, err := json.Marshal([]string{"webconsole subscriber", ue})
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", string(key)); err != nil {
+			return err
+		}
 	}
-	_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", string(key))
-	return err
+	return nil
 }
 
 // ---------------------------------------------------------------- read
@@ -212,7 +227,7 @@ func (p *webconsolePg) ReplaceSubscriber(ctx context.Context, sub *db.Subscriber
 func (p *webconsolePg) writeSubscriber(ctx context.Context, tx pgx.Tx, sub *db.SubscriberWrite, replace bool) error {
 	k := sub.SubscriberKey
 	ue, plmn := k.UeId, k.ServingPlmnId
-	if err := lockSubscriber(ctx, tx, k); err != nil {
+	if err := lockUes(ctx, tx, ue); err != nil {
 		return err
 	}
 	if replace {
@@ -291,7 +306,7 @@ func (p *webconsolePg) PatchSubscriber(ctx context.Context, patch *db.Subscriber
 	k := patch.SubscriberKey
 	ue, plmn := k.UeId, k.ServingPlmnId
 	return p.inTx(ctx, func(tx pgx.Tx) error {
-		if err := lockSubscriber(ctx, tx, k); err != nil {
+		if err := lockUes(ctx, tx, ue); err != nil {
 			return err
 		}
 		// Replace all smData with the new set.
@@ -343,7 +358,7 @@ func (p *webconsolePg) DeleteSubscriber(ctx context.Context, key db.SubscriberKe
 		scopedUe, scopedKey = []any{ue, scope.TenantId}, []any{ue, plmn, scope.TenantId}
 	}
 	return p.inTx(ctx, func(tx pgx.Tx) error {
-		if err := lockSubscriber(ctx, tx, key); err != nil {
+		if err := lockUes(ctx, tx, ue); err != nil {
 			return err
 		}
 		for _, d := range []struct {
@@ -395,6 +410,9 @@ func (p *webconsolePg) DeleteSubscribers(ctx context.Context, keys []db.Subscrib
 		scopedUe, scopedKey = []any{ues, scope.TenantId}, []any{ues, plmns, scope.TenantId}
 	}
 	return p.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockUes(ctx, tx, ues...); err != nil {
+			return err
+		}
 		for _, d := range []struct {
 			table, where string
 			args         []any

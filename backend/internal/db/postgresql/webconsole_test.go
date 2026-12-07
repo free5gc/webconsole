@@ -292,6 +292,12 @@ func TestSessionCopyIsLeftToPcf(t *testing.T) {
 	assert.Equal(t, "3000", templates[0]["quota"])
 
 	key := db.SubscriberKey{UeId: ue, ServingPlmnId: testPlmn}
+	sub, err := s.GetSubscriber(ctx, key)
+	require.NoError(t, err)
+	require.Len(t, sub.ChargingData, 1, "GetSubscriber returns the template, not the session copy")
+	assert.Equal(t, "3000", sub.ChargingData[0]["quota"])
+	assert.Nil(t, sub.ChargingData[0]["ratingGroup"])
+
 	require.NoError(t, s.DeleteSubscriber(ctx, key, db.TenantScope{}))
 	templates, err = s.ListChargingData(ctx, "Online")
 	require.NoError(t, err)
@@ -325,4 +331,100 @@ func TestTenantScopeKeepsAuthenticationSubscription(t *testing.T) {
 	assert.Equal(t, 1, count(), "DeleteSubscribers scoped to t2")
 	require.NoError(t, s.DeleteSubscriber(t.Context(), key, db.TenantScope{TenantId: "t1"}))
 	assert.Equal(t, 0, count(), "DeleteSubscriber scoped to t1")
+}
+
+// TestSliceTemplateWithoutQosRef: webconsole's model omits qosRef 0, so a
+// slice-level template is stored without it. Writing the subscriber again
+// must update that template, not add a second one (PCF's template lookup
+// treats a missing qosRef as 0 too).
+func TestSliceTemplateWithoutQosRef(t *testing.T) {
+	const ue = "imsi-208930000000001"
+	s := newStore(t)
+	ctx := t.Context()
+	slice := func(quota string) db.ChargingDataEntry {
+		return db.ChargingDataEntry{
+			Doc: db.Document{
+				"snssai": snssai, "dnn": "", "filter": "",
+				"chargingMethod": "Online", "quota": quota, "unitCost": "1",
+			},
+			Snssai: snssai,
+			Quota:  quota,
+		}
+	}
+	for _, quota := range []string{"1000", "2000"} {
+		_, err := s.CreateSubscriber(ctx, subscriberWith(ue, slice(quota)))
+		require.NoError(t, err)
+	}
+	templates, err := s.ListChargingData(ctx, "Online")
+	require.NoError(t, err)
+	require.Len(t, templates, 1, "one slice-level template")
+	assert.Equal(t, "2000", templates[0]["quota"])
+	assert.NotContains(t, templates[0], "qosRef")
+}
+
+// TestConcurrentSubscriberWritesDoNotDeadlock runs every multi-table write
+// and delete at the same time on overlapping subscribers: the same UE in two
+// PLMNs, and batches that list the same UEs in opposite orders. Without the
+// per-UE lock taken in sorted order, PostgreSQL aborts some of them with a
+// deadlock (SQLSTATE 40P01).
+func TestConcurrentSubscriberWritesDoNotDeadlock(t *testing.T) {
+	const ue1, ue2 = "imsi-208930000000001", "imsi-208930000000002"
+	const plmnA, plmnB = "20893", "46692"
+	s := newStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+
+	sub := func(ue, plmn string) *db.SubscriberWrite {
+		w := subscriberWith(ue, chargingEntry("1000"))
+		w.ServingPlmnId = plmn
+		w.SmData = []db.SmDataEntry{{Doc: db.Document{"singleNssai": db.Document{"sst": 1, "sd": "010203"}}}}
+		w.FlowRules = []db.Document{{"filter": "1.1.1.1/32", "snssai": snssai, "dnn": "internet"}}
+		return w
+	}
+	patch := func(ue, plmn string) *db.SubscriberPatch {
+		return &db.SubscriberPatch{
+			SubscriberKey:                 db.SubscriberKey{UeId: ue, ServingPlmnId: plmn},
+			WebAuthenticationSubscription: db.Document{"sequenceNumber": "000000000001"},
+			AuthenticationSubscription:    db.Document{"sequenceNumber": "000000000001"},
+			AmData:                        db.Document{"gpsis": []any{"msisdn-0900000001"}},
+			SmfSelectionData:              db.Document{},
+			AmPolicyData:                  db.Document{},
+			SmPolicyData:                  db.Document{},
+		}
+	}
+	keys := func(k ...db.SubscriberKey) []db.SubscriberKey { return k }
+	a1 := db.SubscriberKey{UeId: ue1, ServingPlmnId: plmnA}
+	b1 := db.SubscriberKey{UeId: ue1, ServingPlmnId: plmnB}
+	a2 := db.SubscriberKey{UeId: ue2, ServingPlmnId: plmnA}
+
+	ops := []func() error{
+		func() error { _, err := s.ReplaceSubscriber(ctx, sub(ue1, plmnA)); return err },
+		func() error { _, err := s.CreateSubscriber(ctx, sub(ue1, plmnB)); return err },
+		func() error { _, err := s.ReplaceSubscriber(ctx, sub(ue2, plmnA)); return err },
+		func() error { return s.PatchSubscriber(ctx, patch(ue1, plmnB)) },
+		func() error { return s.PatchSubscriber(ctx, patch(ue2, plmnA)) },
+		func() error { return s.DeleteSubscriber(ctx, a1, db.TenantScope{}) },
+		func() error { return s.DeleteSubscribers(ctx, keys(a1, a2), db.TenantScope{}) },
+		func() error { return s.DeleteSubscribers(ctx, keys(a2, b1), db.TenantScope{}) },
+	}
+	const rounds = 25
+	var wg sync.WaitGroup
+	errs := make(chan error, len(ops)*rounds)
+	for i, op := range ops {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := range rounds {
+				if err := op(); err != nil {
+					errs <- fmt.Errorf("op %d round %d: %w", i, r, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
 }

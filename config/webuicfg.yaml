@@ -8,7 +8,7 @@ configuration:
     # postgresql: # used when type is postgresql
     #   url: postgresql://free5gc:free5gc@localhost:5432/free5gc # shared with PCF and CHF
     #   udrSchema: udr # schema of UDR's tables (UDR's db.postgresql.schema)
-    #   ensureIndexes: true
+    # ensureIndexes: true # create webconsole's indexes at startup (PostgreSQL), like PCF and CHF
     mongodb:
       name: free5gc # name of the mongodb
       url: mongodb://localhost:27017 # a valid URL of the mongodb

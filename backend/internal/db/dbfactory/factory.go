@@ -31,7 +31,7 @@ func NewWebconsoleDb(ctx context.Context, cfg *factory.DbConfig) (db.WebconsoleD
 		return postgresql.NewWebconsole(ctx, &postgresql.Config{
 			Url:           cfg.Postgresql.Url,
 			UdrSchema:     cfg.Postgresql.UdrSchema,
-			EnsureIndexes: cfg.Postgresql.EnsureIndexes,
+			EnsureIndexes: cfg.EnsureIndexes,
 		})
 	default:
 		return nil, fmt.Errorf("unsupported db type %q", cfg.Type)
