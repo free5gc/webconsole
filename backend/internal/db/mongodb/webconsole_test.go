@@ -122,9 +122,21 @@ func newStore(t *testing.T) (db.WebconsoleDbOperation, *mongo.Database) {
 }
 
 func TestWebconsoleContract(t *testing.T) {
-	dbtest.RunSuite(t, func(t *testing.T) db.WebconsoleDbOperation {
-		s, _ := newStore(t)
-		return s
+	dbtest.RunSuite(t, dbtest.Harness{
+		New: func(t *testing.T) db.WebconsoleDbOperation {
+			s, _ := newStore(t)
+			return s
+		},
+		// PCF on MongoDB sets ratingGroup on the record webconsole wrote.
+		AssignRatingGroup: func(t *testing.T, ctx context.Context, ueId, quota string, ratingGroup int32) {
+			t.Helper()
+			_, testDb := connect(t)
+			res, err := testDb.Collection(collChargingData).UpdateOne(ctx,
+				bson.M{"ueId": ueId, "quota": quota},
+				bson.M{"$set": bson.M{"ratingGroup": ratingGroup}})
+			require.NoError(t, err)
+			require.EqualValues(t, 1, res.MatchedCount, "charging record of %s with quota %s", ueId, quota)
+		},
 	})
 }
 

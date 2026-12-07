@@ -4,7 +4,11 @@ info:
 
 configuration:
   db: # the database used by this webui
-    type: mongodb # only mongodb is supported
+    type: mongodb # mongodb or postgresql
+    # postgresql: # used when type is postgresql
+    #   url: postgresql://free5gc:free5gc@localhost:5432/free5gc # shared with PCF and CHF
+    #   udrSchema: udr # schema of UDR's tables (UDR's db.postgresql.schema)
+    #   ensureIndexes: true
     mongodb:
       name: free5gc # name of the mongodb
       url: mongodb://localhost:27017 # a valid URL of the mongodb

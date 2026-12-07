@@ -13,6 +13,20 @@ jobs:
         image: mongo:7.0
         ports:
           - 27017:27017
+      postgres:
+        # Includes ICU, which UDR's migration needs.
+        image: postgres:17
+        env:
+          POSTGRES_USER: free5gc
+          POSTGRES_PASSWORD: free5gc
+          POSTGRES_DB: free5gc
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U free5gc"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     strategy:
       matrix:
         go: [ '1.26.2' ]
@@ -29,8 +43,10 @@ jobs:
 
     - name: Test
       env:
-        # Runs the internal/db contract tests against the mongo service.
+        # Runs the internal/db contract tests against the mongo and postgres
+        # services.
         MONGODB_URL: mongodb://127.0.0.1:27017
+        POSTGRESQL_TEST_URL: postgres://free5gc:free5gc@127.0.0.1:5432/free5gc?sslmode=disable
       run: go test -v ./...
 
     - name: Check database mocks

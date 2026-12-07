@@ -1,15 +1,16 @@
 // Package db is webconsole's database abstraction layer.
 //
 // Business code (backend/WebUI, backend/webui_service) depends only on the
-// interfaces in this package. The MongoDB implementation lives in
-// internal/db/mongodb and is the only package allowed to use the MongoDB
-// driver or free5gc/util's MongoDB helpers (enforced by depguard).
+// interfaces in this package. The implementations live in internal/db/mongodb
+// and internal/db/postgresql; only they may use a database driver (enforced by
+// depguard), and only internal/db/dbfactory picks one.
 package db
 
 import "errors"
 
 // Document is a schemaless record, identical to what the MongoDB
-// implementation returns (_id stripped). Values keep the types stored in the database.
+// implementation returns (_id stripped). Values keep the types stored in the
+// database: MongoDB keeps int32 / int64, PostgreSQL (jsonb) returns float64.
 type Document = map[string]interface{}
 
 var (
@@ -23,4 +24,7 @@ var (
 // DbType selects the implementation built by dbfactory.
 type DbType string
 
-const DbTypeMongoDB DbType = "mongodb"
+const (
+	DbTypeMongoDB    DbType = "mongodb"
+	DbTypePostgreSQL DbType = "postgresql"
+)

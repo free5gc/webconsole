@@ -66,8 +66,21 @@ type Configuration struct {
 
 // DbConfig selects and configures the database (configuration.db).
 type DbConfig struct {
-	Type    string   `yaml:"type" valid:"required,in(mongodb)"`
-	Mongodb *Mongodb `yaml:"mongodb,omitempty" valid:"optional"`
+	Type       string      `yaml:"type" valid:"required,in(mongodb|postgresql)"`
+	Mongodb    *Mongodb    `yaml:"mongodb,omitempty" valid:"optional"`
+	Postgresql *Postgresql `yaml:"postgresql,omitempty" valid:"optional"`
+}
+
+// Postgresql is configuration.db.postgresql.
+type Postgresql struct {
+	// Url is the connection URL, e.g. postgresql://user:pass@host:5432/free5gc.
+	// Its search_path holds the policy tables shared with PCF and CHF.
+	Url string `yaml:"url" valid:"required"`
+	// UdrSchema is the schema of UDR's tables (UDR's db.postgresql.schema);
+	// default "udr".
+	UdrSchema string `yaml:"udrSchema,omitempty" valid:"optional"`
+	// EnsureIndexes creates webconsole's indexes, like PCF's and CHF's option.
+	EnsureIndexes bool `yaml:"ensureIndexes,omitempty" valid:"optional"`
 }
 
 func (c *Configuration) validate() (bool, error) {
@@ -87,6 +100,9 @@ func (c *Configuration) validate() (bool, error) {
 		}
 		if c.Db.Type == "mongodb" && c.Db.Mongodb == nil {
 			return false, govalidator.Errors{errors.New("db.mongodb is required when db.type is mongodb")}
+		}
+		if c.Db.Type == "postgresql" && c.Db.Postgresql == nil {
+			return false, govalidator.Errors{errors.New("db.postgresql is required when db.type is postgresql")}
 		}
 	case c.Mongodb != nil:
 		logger.CfgLog.Warnln("configuration.mongodb is deprecated, use configuration.db " +

@@ -40,13 +40,24 @@ const (
 	fieldTenantName = "tenantName"
 )
 
-// RunSuite runs the contract against the implementation returned by newImpl.
-//
-// newImpl is called once per subtest and must return a store that is empty.
-// The suite never calls Close: the caller owns the connection lifecycle
-// (implementations may share one connection between the stores they return).
-func RunSuite(t *testing.T, newImpl func(t *testing.T) db.WebconsoleDbOperation) {
+// Harness is what an implementation provides to the suite.
+type Harness struct {
+	// New is called once per subtest and must return a store that is empty.
+	// The suite never calls Close: the caller owns the connection lifecycle
+	// (implementations may share one connection between the stores they
+	// return).
+	New func(t *testing.T) db.WebconsoleDbOperation
+	// AssignRatingGroup does what PCF does when a session starts on the
+	// charging record of ueId with this quota: it gives it ratingGroup, in
+	// the place this implementation's PCF keeps it.
+	AssignRatingGroup func(t *testing.T, ctx context.Context, ueId, quota string, ratingGroup int32)
+}
+
+// RunSuite runs the contract against the implementation h provides.
+func RunSuite(t *testing.T, h Harness) {
 	t.Helper()
+	require.NotNil(t, h.New, "Harness.New")
+	require.NotNil(t, h.AssignRatingGroup, "Harness.AssignRatingGroup")
 	cases := []struct {
 		name string
 		fn   func(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation)
@@ -67,13 +78,15 @@ func RunSuite(t *testing.T, newImpl func(t *testing.T) db.WebconsoleDbOperation)
 		{"DeleteSubscriberTenantScope", testDeleteSubscriberTenantScope},
 		{"DeleteSubscribers", testDeleteSubscribers},
 		{"DeleteSubscribersTenantScope", testDeleteSubscribersTenantScope},
-		{"ChargingData", testChargingData},
+		{"ChargingData", func(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
+			testChargingData(t, ctx, s, h.AssignRatingGroup)
+		}},
 		{"FindStaticIpCollision", testFindStaticIpCollision},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := newImpl(t)
-			require.NotNil(t, s, "newImpl returned nil")
+			s := h.New(t)
+			require.NotNil(t, s, "Harness.New returned nil")
 			c.fn(t, t.Context(), s)
 		})
 	}
@@ -942,13 +955,13 @@ func testDeleteSubscribersTenantScope(t *testing.T, ctx context.Context, s db.We
 	assert.Len(t, amData, 1)
 }
 
-func testChargingData(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
+func testChargingData(
+	t *testing.T, ctx context.Context, s db.WebconsoleDbOperation,
+	assignRatingGroup func(t *testing.T, ctx context.Context, ueId, quota string, ratingGroup int32),
+) {
 	const ue1, ue2 = "imsi-208930000000001", "imsi-208930000000002"
 
-	// ratingGroup is normally assigned by PCF; here it is part of the stored
-	// record. A null ratingGroup counts as "no ratingGroup yet".
-	withRg := flowCharging(methodOnline, "7000", filterB, 2)
-	withRg.Doc["ratingGroup"] = int32(3)
+	// A null ratingGroup counts as "no ratingGroup yet".
 	nullRg := flowCharging(methodOnline, "8000", "3.3.3.3/32", 3)
 	nullRg.Doc["ratingGroup"] = nil
 
@@ -956,18 +969,25 @@ func testChargingData(t *testing.T, ctx context.Context, s db.WebconsoleDbOperat
 	sub.ChargingData = []db.ChargingDataEntry{
 		sliceCharging(methodOffline, "0", 0),
 		flowCharging(methodOnline, "5000", filterA, 1),
-		withRg,
+		flowCharging(methodOnline, "7000", filterB, 2),
 		nullRg,
 	}
 	mustCreate(t, ctx, s, sub)
 	sub = newSubscriber(ue2, "t1")
 	sub.ChargingData = []db.ChargingDataEntry{sliceCharging(methodOnline, "6000", 0)}
 	mustCreate(t, ctx, s, sub)
+	// PCF starts a session on the 7000 record.
+	assignRatingGroup(t, ctx, ue1, "7000", 3)
 
 	online, err := s.ListChargingData(ctx, methodOnline)
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"5000", "8000", "6000"}, stringsOf(online, "quota"),
+	// Whether the record of the running session is still listed depends on
+	// where PCF keeps the ratingGroup: MongoDB sets it on the record (not
+	// listed), PostgreSQL on a copy (the record webconsole wrote is listed).
+	quotas := stringsOf(online, "quota")
+	assert.Subset(t, quotas, []string{"5000", "8000", "6000"},
 		"Online records without ratingGroup (missing or null)")
+	assert.Subset(t, []string{"5000", "7000", "8000", "6000"}, quotas, "only Online records")
 	for _, d := range online {
 		assert.Nil(t, d["ratingGroup"], "ListChargingData returns only records without ratingGroup")
 	}

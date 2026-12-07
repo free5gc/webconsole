@@ -1,0 +1,420 @@
+package postgresql
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/free5gc/webconsole/backend/internal/db"
+)
+
+// Field names written into the documents.
+const (
+	fieldUeId          = "ueId"
+	fieldServingPlmnId = "servingPlmnId"
+	fieldTenantId      = "tenantId"
+	fieldRatingGroup   = "ratingGroup"
+	fieldDnn           = "dnn"
+	fieldFilter        = "filter"
+)
+
+// Conditions on UDR's tables and webconsole_web_authentication, which have
+// generated ue_id / serving_plmn_id columns.
+const (
+	byUe          = "ue_id = $1"
+	byKey         = "ue_id = $1 AND serving_plmn_id = $2"
+	byUeTenant    = byUe + " AND doc ->> 'tenantId' = $2"
+	byKeyTenant   = byKey + " AND doc ->> 'tenantId' = $3"
+	byUes         = "ue_id = ANY($1)"
+	byKeys        = "(ue_id, serving_plmn_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))"
+	byUesTenant   = byUes + " AND doc ->> 'tenantId' = $2"
+	byKeysTenant  = byKeys + " AND doc ->> 'tenantId' = $3"
+	webAuthTenant = byUe + " AND tenant_id = $2"
+	webAuthsScope = byUes + " AND tenant_id = $2"
+)
+
+// Conditions on the policy tables shared with PCF and CHF, which have no
+// generated columns. A charging record without ratingGroup is the template
+// webconsole writes; PCF copies it with a ratingGroup when a session starts,
+// and CHF updates the copy's quota. Webconsole only ever changes templates.
+const (
+	owner      = "doc ->> 'ueId' = $1 AND doc ->> 'servingPlmnId' = $2"
+	owners     = "(doc ->> 'ueId', doc ->> 'servingPlmnId') IN (SELECT * FROM unnest($1::text[], $2::text[]))"
+	isTemplate = " AND doc ->> 'ratingGroup' IS NULL"
+	// templateKey is the key MongoDB's chargingData upsert uses.
+	templateKey = owner + " AND doc ->> 'snssai' = $3 AND doc ->> 'dnn' = $4" +
+		" AND doc -> 'qosRef' = to_jsonb($5::integer) AND doc ->> 'filter' = $6" + isTemplate
+)
+
+func ueFields(ueId, tenantId string) db.Document {
+	f := db.Document{fieldUeId: ueId}
+	if tenantId != "" {
+		f[fieldTenantId] = tenantId
+	}
+	return f
+}
+
+func keyFields(k db.SubscriberKey, tenantId string) db.Document {
+	f := ueFields(k.UeId, tenantId)
+	f[fieldServingPlmnId] = k.ServingPlmnId
+	return f
+}
+
+// lockSubscriber serializes writes of one subscriber, even before any of its
+// rows exists.
+func lockSubscriber(ctx context.Context, tx pgx.Tx, k db.SubscriberKey) error {
+	key, err := json.Marshal([]string{"webconsole subscriber", k.UeId, k.ServingPlmnId})
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", string(key))
+	return err
+}
+
+// ---------------------------------------------------------------- read
+
+// ListSubscribers reads every amData record and its web authentication in
+// one query (MongoDB needs one query per subscriber).
+func (p *webconsolePg) ListSubscribers(ctx context.Context) ([]db.SubscriberListEntry, error) {
+	rows, err := p.pool.Query(ctx, "SELECT a.doc - '_id', w.doc - '_id' FROM "+p.udr.amData+" a"+
+		" LEFT JOIN LATERAL (SELECT doc FROM "+tableWebAuth+" WHERE ue_id = a.ue_id ORDER BY id LIMIT 1) w ON true"+
+		" ORDER BY a.id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []db.SubscriberListEntry{}
+	for rows.Next() {
+		var amData, webAuth []byte
+		if err = rows.Scan(&amData, &webAuth); err != nil {
+			return nil, err
+		}
+		var entry db.SubscriberListEntry
+		if entry.AmData, err = decode(amData); err != nil {
+			return nil, err
+		}
+		if entry.WebAuthenticationSubscription, err = decode(webAuth); err != nil {
+			return nil, err
+		}
+		out = append(out, entry)
+	}
+	return out, rows.Err()
+}
+
+// GetSubscriber reads every record from one snapshot, so a concurrent replace
+// is seen either completely or not at all.
+func (p *webconsolePg) GetSubscriber(ctx context.Context, key db.SubscriberKey) (*db.SubscriberData, error) {
+	var s db.SubscriberData
+	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	err := pgx.BeginTxFunc(ctx, p.pool, opts, func(tx pgx.Tx) error {
+		ue, plmn := key.UeId, key.ServingPlmnId
+		var err error
+		if s.WebAuthenticationSubscription, err = getOneOrNil(ctx, tx, tableWebAuth, byUe, ue); err != nil {
+			return err
+		}
+		if s.SmData, err = list(ctx, tx, p.udr.smData, byKey, ue, plmn); err != nil {
+			return err
+		}
+		if s.SmfSelectionData, err = getOneOrNil(ctx, tx, p.udr.smfSel, byKey, ue, plmn); err != nil {
+			return err
+		}
+		if s.AmPolicyData, err = getOneOrNil(ctx, tx, p.udr.amPolicy, byUe, ue); err != nil {
+			return err
+		}
+		if s.SmPolicyData, err = getOneOrNil(ctx, tx, p.udr.smPolicy, byUe, ue); err != nil {
+			return err
+		}
+		if s.FlowRules, err = list(ctx, tx, tableFlowRule, owner, ue, plmn); err != nil {
+			return err
+		}
+		if s.QosFlows, err = list(ctx, tx, tableQosFlow, owner, ue, plmn); err != nil {
+			return err
+		}
+		s.ChargingData, err = list(ctx, tx, tableCharging, owner+isTemplate, ue, plmn)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+func (p *webconsolePg) GetWebAuthenticationSubscription(ctx context.Context, ueId string) (db.Document, error) {
+	return getOne(ctx, p.pool, tableWebAuth, byUe, ueId)
+}
+
+func (p *webconsolePg) GetSmPolicyData(ctx context.Context, ueId string) (db.Document, error) {
+	return getOne(ctx, p.pool, p.udr.smPolicy, byUe, ueId)
+}
+
+func (p *webconsolePg) GetAmData(ctx context.Context, key db.SubscriberKey) (db.Document, error) {
+	return getOne(ctx, p.pool, p.udr.amData, byKey, key.UeId, key.ServingPlmnId)
+}
+
+func (p *webconsolePg) GetAmDataByTenant(ctx context.Context, tenantId, ueId string) (db.Document, error) {
+	return getOne(ctx, p.pool, p.udr.amData, byUeTenant, ueId, tenantId)
+}
+
+func (p *webconsolePg) ListAmDataByTenant(ctx context.Context, tenantId string) ([]db.Document, error) {
+	return list(ctx, p.pool, p.udr.amData, "doc ->> 'tenantId' = $1", tenantId)
+}
+
+func (p *webconsolePg) GetIdentityByGpsi(ctx context.Context, gpsi string) (db.Document, error) {
+	return getOne(ctx, p.pool, p.udr.identity, "gpsi = $1", gpsi)
+}
+
+func (p *webconsolePg) PutIdentityData(ctx context.Context, ueId, gpsi string) error {
+	return p.inTx(ctx, func(tx pgx.Tx) error {
+		return putOne(ctx, tx, p.udr.identity, byUe, db.Document{fieldUeId: ueId, "gpsi": gpsi}, ueId)
+	})
+}
+
+func (p *webconsolePg) DeleteIdentityData(ctx context.Context, ueId string) error {
+	return deleteOne(ctx, p.pool, p.udr.identity, byUe, ueId)
+}
+
+func (p *webconsolePg) FindStaticIpCollision(ctx context.Context, q db.StaticIpQuery) ([]db.Document, error) {
+	where := "snssai_sst = to_jsonb($1::integer) AND ue_id IS DISTINCT FROM $2"
+	args := []any{q.Sst, q.ExcludeUeId}
+	if q.Sd != "" {
+		where += " AND snssai_sd = $3"
+		args = append(args, q.Sd)
+	} else {
+		where += " AND (snssai_sd IS NULL OR snssai_sd = '')"
+	}
+	return list(ctx, p.pool, p.udr.smData, where, args...)
+}
+
+// ---------------------------------------------------------------- write
+
+// CreateSubscriber stores the subscriber in one transaction.
+//
+// It never reports a RechargeEvent: webconsole only writes charging templates,
+// and the quota CHF uses lives in PCF's per-session copy, which keeps its
+// quota until the session ends.
+func (p *webconsolePg) CreateSubscriber(ctx context.Context, sub *db.SubscriberWrite) ([]db.RechargeEvent, error) {
+	return nil, p.inTx(ctx, func(tx pgx.Tx) error {
+		return p.writeSubscriber(ctx, tx, sub, false)
+	})
+}
+
+// ReplaceSubscriber removes the flow rules, QoS flows and charging templates
+// of the subscriber, then writes it like CreateSubscriber, in one transaction.
+// Charging copies of running sessions are kept (they belong to PCF and CHF).
+func (p *webconsolePg) ReplaceSubscriber(ctx context.Context, sub *db.SubscriberWrite) ([]db.RechargeEvent, error) {
+	return nil, p.inTx(ctx, func(tx pgx.Tx) error {
+		return p.writeSubscriber(ctx, tx, sub, true)
+	})
+}
+
+// writeSubscriber writes the records in the order of the MongoDB implementation.
+func (p *webconsolePg) writeSubscriber(ctx context.Context, tx pgx.Tx, sub *db.SubscriberWrite, replace bool) error {
+	k := sub.SubscriberKey
+	ue, plmn := k.UeId, k.ServingPlmnId
+	if err := lockSubscriber(ctx, tx, k); err != nil {
+		return err
+	}
+	if replace {
+		for _, d := range []struct{ table, where string }{
+			{tableFlowRule, owner}, {tableQosFlow, owner}, {tableCharging, owner + isTemplate},
+		} {
+			if err := deleteMany(ctx, tx, d.table, d.where, ue, plmn); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Replace all smData with the new set.
+	if err := deleteMany(ctx, tx, p.udr.smData, byKey, ue, plmn); err != nil {
+		return err
+	}
+	keyed := keyFields(k, "")
+	for _, sm := range sub.SmData {
+		if err := insert(ctx, tx, p.udr.smData, withFields(sm.Doc, keyed)); err != nil {
+			return err
+		}
+	}
+	for _, d := range sub.FlowRules {
+		if err := insert(ctx, tx, tableFlowRule, withFields(d, keyed)); err != nil {
+			return err
+		}
+	}
+	for _, d := range sub.QosFlows {
+		if err := insert(ctx, tx, tableQosFlow, withFields(d, keyed)); err != nil {
+			return err
+		}
+	}
+	for _, cd := range sub.ChargingData {
+		if err := writeChargingTemplate(ctx, tx, k, cd); err != nil {
+			return err
+		}
+	}
+
+	for _, put := range []struct {
+		table, where string
+		doc          db.Document
+		args         []any
+	}{
+		{tableWebAuth, byUe, withFields(sub.WebAuthenticationSubscription, ueFields(ue, sub.TenantId)), []any{ue}},
+		{p.udr.auth, byUe, withFields(sub.AuthenticationSubscription, ueFields(ue, sub.TenantId)), []any{ue}},
+		{p.udr.amData, byKey, withFields(sub.AmData, keyFields(k, sub.TenantId)), []any{ue, plmn}},
+		{p.udr.smfSel, byKey, withFields(sub.SmfSelectionData, keyed), []any{ue, plmn}},
+		{p.udr.amPolicy, byUe, withFields(sub.AmPolicyData, ueFields(ue, "")), []any{ue}},
+		{p.udr.smPolicy, byUe, withFields(sub.SmPolicyData, ueFields(ue, "")), []any{ue}},
+	} {
+		if err := putOne(ctx, tx, put.table, put.where, put.doc, put.args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeChargingTemplate upserts the template of one charging entry, with the
+// key of the MongoDB implementation. A ratingGroup in the entry is dropped:
+// PCF tells sessions from templates by it.
+func writeChargingTemplate(ctx context.Context, tx pgx.Tx, k db.SubscriberKey, cd db.ChargingDataEntry) error {
+	doc := withFields(cd.Doc, keyFields(k, ""))
+	delete(doc, fieldRatingGroup)
+	dnn, filter := cd.Dnn, cd.Filter
+	if dnn == "" || filter == "" {
+		// Slice-level charging
+		dnn, filter = "", ""
+		doc[fieldDnn], doc[fieldFilter] = "", ""
+	}
+	return putOne(ctx, tx, tableCharging, templateKey, doc,
+		k.UeId, k.ServingPlmnId, cd.Snssai, dnn, cd.QosRef, filter)
+}
+
+// PatchSubscriber applies the patch in one transaction.
+func (p *webconsolePg) PatchSubscriber(ctx context.Context, patch *db.SubscriberPatch) error {
+	k := patch.SubscriberKey
+	ue, plmn := k.UeId, k.ServingPlmnId
+	return p.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockSubscriber(ctx, tx, k); err != nil {
+			return err
+		}
+		// Replace all smData with the new set.
+		if err := deleteMany(ctx, tx, p.udr.smData, byKey, ue, plmn); err != nil {
+			return err
+		}
+		keyed := keyFields(k, "")
+		for _, d := range patch.SmData {
+			if err := insert(ctx, tx, p.udr.smData, withFields(d, keyed)); err != nil {
+				return err
+			}
+		}
+		for _, s := range []struct {
+			table, where string
+			doc          db.Document
+			args         []any
+		}{
+			{tableWebAuth, byUe, withFields(patch.WebAuthenticationSubscription, ueFields(ue, patch.TenantId)), []any{ue}},
+			{p.udr.auth, byUe, withFields(patch.AuthenticationSubscription, ueFields(ue, patch.TenantId)), []any{ue}},
+			{p.udr.amData, byKey, withFields(patch.AmData, keyFields(k, patch.TenantId)), []any{ue, plmn}},
+			{p.udr.smfSel, byKey, withFields(patch.SmfSelectionData, keyed), []any{ue, plmn}},
+			{p.udr.amPolicy, byUe, withFields(patch.AmPolicyData, ueFields(ue, "")), []any{ue}},
+		} {
+			if err := mergePatch(ctx, tx, s.table, s.where, s.doc, s.args...); err != nil {
+				return err
+			}
+		}
+		smPolicy := withFields(patch.SmPolicyData, ueFields(ue, ""))
+		if patch.ReplaceSmPolicyData {
+			return putOne(ctx, tx, p.udr.smPolicy, byUe, smPolicy, ue)
+		}
+		return mergePatch(ctx, tx, p.udr.smPolicy, byUe, smPolicy, ue)
+	})
+}
+
+// ---------------------------------------------------------------- delete
+
+// DeleteSubscriber deletes one subscriber in one transaction. Charging
+// copies of running sessions are left to PCF.
+func (p *webconsolePg) DeleteSubscriber(ctx context.Context, key db.SubscriberKey, scope db.TenantScope) error {
+	ue, plmn := key.UeId, key.ServingPlmnId
+	ueArgs, keyArgs := []any{ue}, []any{ue, plmn}
+	authWhere, webAuthWhere, amWhere := byUe, byUe, byKey
+	if scope.TenantId != "" {
+		authWhere, webAuthWhere, amWhere = byUeTenant, webAuthTenant, byKeyTenant
+	}
+	scopedUe, scopedKey := ueArgs, keyArgs
+	if scope.TenantId != "" {
+		scopedUe, scopedKey = []any{ue, scope.TenantId}, []any{ue, plmn, scope.TenantId}
+	}
+	return p.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockSubscriber(ctx, tx, key); err != nil {
+			return err
+		}
+		for _, d := range []struct {
+			table, where string
+			args         []any
+			one          bool
+		}{
+			{p.udr.auth, authWhere, scopedUe, true},
+			{tableWebAuth, webAuthWhere, scopedUe, true},
+			{p.udr.amData, amWhere, scopedKey, true},
+			{p.udr.smData, byKey, keyArgs, false},
+			{tableFlowRule, owner, keyArgs, false},
+			{p.udr.smfSel, byKey, keyArgs, true},
+			{p.udr.amPolicy, byUe, ueArgs, true},
+			{p.udr.smPolicy, byUe, ueArgs, true},
+			{tableQosFlow, owner, keyArgs, false},
+			{tableCharging, owner + isTemplate, keyArgs, false},
+			{p.udr.identity, byUe, ueArgs, true},
+		} {
+			del := deleteMany
+			if d.one {
+				del = deleteOne
+			}
+			if err := del(ctx, tx, d.table, d.where, d.args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// DeleteSubscribers deletes several subscribers with one statement per table,
+// in one transaction.
+func (p *webconsolePg) DeleteSubscribers(ctx context.Context, keys []db.SubscriberKey, scope db.TenantScope) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	ues := make([]string, 0, len(keys))
+	plmns := make([]string, 0, len(keys))
+	for _, k := range keys {
+		ues = append(ues, k.UeId)
+		plmns = append(plmns, k.ServingPlmnId)
+	}
+	ueArgs, keyArgs := []any{ues}, []any{ues, plmns}
+	authWhere, webAuthWhere, amWhere := byUes, byUes, byKeys
+	scopedUe, scopedKey := ueArgs, keyArgs
+	if scope.TenantId != "" {
+		authWhere, webAuthWhere, amWhere = byUesTenant, webAuthsScope, byKeysTenant
+		scopedUe, scopedKey = []any{ues, scope.TenantId}, []any{ues, plmns, scope.TenantId}
+	}
+	return p.inTx(ctx, func(tx pgx.Tx) error {
+		for _, d := range []struct {
+			table, where string
+			args         []any
+		}{
+			{p.udr.auth, authWhere, scopedUe},
+			{tableWebAuth, webAuthWhere, scopedUe},
+			{p.udr.amData, amWhere, scopedKey},
+			{p.udr.smData, byKeys, keyArgs},
+			{tableFlowRule, owners, keyArgs},
+			{p.udr.smfSel, byKeys, keyArgs},
+			{p.udr.amPolicy, byUes, ueArgs},
+			{p.udr.smPolicy, byUes, ueArgs},
+			{tableQosFlow, owners, keyArgs},
+			{tableCharging, owners + isTemplate, keyArgs},
+			{p.udr.identity, byUes, ueArgs},
+		} {
+			if err := deleteMany(ctx, tx, d.table, d.where, d.args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
