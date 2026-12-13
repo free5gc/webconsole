@@ -21,7 +21,7 @@
     "react-router-dom": "^6.22.2",
     "react-window": "^2.2.7",
     "typescript": "^5.3.3",
-    "vite": "^6.4.4",
+    "vite": "^6.4.5",
     "web-vitals": "^3.5.2",
     "zod": "^4.6.6"
   },
