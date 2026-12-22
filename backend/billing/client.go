@@ -29,7 +29,7 @@ func FTPLogin() (*ftp.ServerConn, error) {
 		return nil, err
 	}
 
-	err = c.Login("admin", "free5gc")
+	err = c.Login(billingConfig.GetFtpCredentials())
 	if err != nil {
 		return nil, err
 	}

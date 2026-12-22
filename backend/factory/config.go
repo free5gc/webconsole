@@ -7,6 +7,7 @@
 package factory
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -24,6 +25,8 @@ const (
 	WebuiDefaultPrivateKeyPath     = "./cert/webui.key"
 	WebuiDefaultConfigPath         = "./config/webuicfg.yaml"
 	WebuiDefaultNfInstanceIdEnvVar = "WEBUI_NF_INSTANCE_ID"
+	BillingDefaultFtpUser          = "admin"
+	BillingDefaultFtpPassword      = "free5gc"
 )
 
 type Config struct {
@@ -66,6 +69,13 @@ func (c *Configuration) validate() (bool, error) {
 		c.NfInstanceId = uuid.New().String()
 	}
 
+	if c.BillingServer != nil {
+		if err := c.BillingServer.validateFtpCredentials(); err != nil {
+			// ReadConfig expects govalidator.Errors.
+			return false, govalidator.Errors{err}
+		}
+	}
+
 	result, err := govalidator.ValidateStruct(c)
 	return result, appendInvalid(err)
 }
@@ -100,6 +110,28 @@ type BillingServer struct {
 	BastPath   string    `yaml:"basePath,omitempty" valid:"type(string),required"`
 	Cert       *Cert     `yaml:"cert,omitempty" valid:"optional"`
 	Port       int       `yaml:"port,omitempty" valid:"optional,port"`
+	// FtpUser and FtpPassword are the account the billing server accepts and the
+	// CHF logs in with; FTPLogin uses it too. Set both or neither.
+	FtpUser     string `yaml:"ftpUser,omitempty" valid:"optional"`
+	FtpPassword string `yaml:"ftpPassword,omitempty" valid:"optional"`
+}
+
+// validateFtpCredentials rejects a user without a password or the reverse: the
+// account would otherwise have an empty password or user name.
+func (b *BillingServer) validateFtpCredentials() error {
+	if (b.FtpUser == "") != (b.FtpPassword == "") {
+		return errors.New("billingServer: set both ftpUser and ftpPassword, or neither")
+	}
+	return nil
+}
+
+// GetFtpCredentials returns the FTP account for CDR transfer, admin/free5gc
+// unless configured.
+func (b *BillingServer) GetFtpCredentials() (user, password string) {
+	if b.FtpUser == "" && b.FtpPassword == "" {
+		return BillingDefaultFtpUser, BillingDefaultFtpPassword
+	}
+	return b.FtpUser, b.FtpPassword
 }
 
 type Mongodb struct {

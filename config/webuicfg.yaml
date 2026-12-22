@@ -21,6 +21,9 @@ configuration:
       end: 2130
     basePath: /tmp/webconsole
     port: 2122 # CGF's FTP server port (not used for now)
+    # FTP account for CDR transfer; must match the CHF's. Set both or neither (default: admin/free5gc)
+    # ftpUser: admin
+    # ftpPassword: free5gc
     cert:
       pem: cert/chf.pem
       key: cert/chf.key

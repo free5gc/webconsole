@@ -59,12 +59,14 @@ func OpenServer(wg *sync.WaitGroup) *BillingDomain {
 		logger.BillingLog.Infof("Use tls: %+v, %+v", params["cert"], params["key"])
 	}
 
+	user, password := billingConfig.GetFtpCredentials()
+
 	ftpConfig := ftpconf.Content{
 		Version: 1,
 		Accesses: []*ftpconf.Access{
 			{
-				User:   "admin",
-				Pass:   "free5gc",
+				User:   user,
+				Pass:   password,
 				Fs:     "os",
 				Params: params,
 			},
