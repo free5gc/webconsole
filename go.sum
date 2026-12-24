@@ -151,12 +151,12 @@ github.com/franela/goblin v0.0.0-20200105215937-c9ffbefa60db/go.mod h1:7dvUGVsVB
 github.com/franela/goreq v0.0.0-20171204163338-bcd34c9993f8/go.mod h1:ZhphrRTfi2rbfLwlschooIH4+wKKDR4Pdxhh+TRoA20=
 github.com/free5gc/chf v1.2.6-0.20260819160712-4e06244b5612 h1:B28Kfir2Glbc76iYDd9byhqY0Rsyv32+h1eJAt1jWo4=
 github.com/free5gc/chf v1.2.6-0.20260819160712-4e06244b5612/go.mod h1:2XC+DdZTpXdzL4Tog24FfGmISa11514B34vhd8ptn6o=
-github.com/free5gc/openapi v1.3.1-0.20261104070955-7fad8e868cb2 h1:BOJSQK6arB7Ohf51fAceHY/cPwXSyb07Tnj6bpm5Wxw=
-github.com/free5gc/openapi v1.3.1-0.20261104070955-7fad8e868cb2/go.mod h1:ixcBUsgwkQBAT/4peVVB0daqxk0qv6V8zOMSFvhKVfo=
+github.com/free5gc/openapi v1.3.1 h1:89qDSZQEO2F5yxpZve4u8u3nJWsPgEfotjifplFl3bk=
+github.com/free5gc/openapi v1.3.1/go.mod h1:ixcBUsgwkQBAT/4peVVB0daqxk0qv6V8zOMSFvhKVfo=
 github.com/free5gc/smf v1.4.6-0.20260819160737-dd94a6c43508 h1:ST4LgftrkU6+kRvqLS5CP1wjDw+Yzs/85Ab3nu8hrH8=
 github.com/free5gc/smf v1.4.6-0.20260819160737-dd94a6c43508/go.mod h1:73OY0o2Hy3M+R4utx7JF1RzhMI9CU8QF6QxX5i+kKIE=
-github.com/free5gc/util v1.4.1-0.20261118044530-a14766fe79d2 h1:7heQWP9a8p9wg1UczgKz4ZkxsdOZerLVRxt6xm4cKDg=
-github.com/free5gc/util v1.4.1-0.20261118044530-a14766fe79d2/go.mod h1:BKve0a2Zc9/31J3mh+bI/81TvqqALjX1VJ7qVTdwc10=
+github.com/free5gc/util v1.4.1 h1:NrIO2VjiGc4XlkGjuHkdFq4LNdpMdvF2FhOK8hfIJP4=
+github.com/free5gc/util v1.4.1/go.mod h1:BKve0a2Zc9/31J3mh+bI/81TvqqALjX1VJ7qVTdwc10=
 github.com/fsnotify/fsnotify v1.4.7/go.mod h1:jwhsz4b93w/PPRr/qN1Yymfu8t87LnFCMoQvtojpjFo=
 github.com/gabriel-vasile/mimetype v1.4.3 h1:in2uUcidCuFcDKtdcBxlR0rJ1+fsokWf+uqxgUFjbI0=
 github.com/gabriel-vasile/mimetype v1.4.3/go.mod h1:d8uq/6HKRL6CGdk+aubisF/M5GcPfT7nKyLpA0lbSSk=
