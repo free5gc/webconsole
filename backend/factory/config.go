@@ -7,6 +7,7 @@
 package factory
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -50,9 +51,11 @@ type Info struct {
 }
 
 type Configuration struct {
-	NfInstanceId  string         `yaml:"nfInstanceId,omitempty" valid:"optional,uuidv4"`
-	WebServer     *WebServer     `yaml:"webServer,omitempty" valid:"optional"`
-	Mongodb       *Mongodb       `yaml:"mongodb" valid:"required"`
+	NfInstanceId string     `yaml:"nfInstanceId,omitempty" valid:"optional,uuidv4"`
+	WebServer    *WebServer `yaml:"webServer,omitempty" valid:"optional"`
+	Db           *DbConfig  `yaml:"db,omitempty" valid:"optional"`
+	// Deprecated: use Db. Still accepted for one release; see validate().
+	Mongodb       *Mongodb       `yaml:"mongodb,omitempty" valid:"optional"`
 	NrfUri        string         `yaml:"nrfUri" valid:"required"`
 	NrfCertPem    string         `yaml:"nrfCertPem,omitempty" valid:"optional"`
 	BillingServer *BillingServer `yaml:"billingServer,omitempty" valid:"required"`
@@ -61,10 +64,38 @@ type Configuration struct {
 	NfHeartBeatTimer int32 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
 }
 
+// DbConfig selects and configures the database (configuration.db).
+type DbConfig struct {
+	Type    string   `yaml:"type" valid:"required,in(mongodb)"`
+	Mongodb *Mongodb `yaml:"mongodb,omitempty" valid:"optional"`
+}
+
 func (c *Configuration) validate() (bool, error) {
 	if c.NfInstanceId == "" {
 		c.NfInstanceId = uuid.New().String()
 	}
+
+	// Errors are returned as govalidator.Errors, like the struct validation
+	// below, because ReadConfig lists them one by one. Only the block in use
+	// is validated: the deprecated one is cleared once Db is chosen, so a
+	// leftover, incomplete configuration.mongodb cannot stop the start.
+	switch {
+	case c.Db != nil:
+		if c.Mongodb != nil {
+			logger.CfgLog.Warnln("configuration.mongodb is deprecated and ignored " +
+				"because configuration.db is set")
+		}
+		if c.Db.Type == "mongodb" && c.Db.Mongodb == nil {
+			return false, govalidator.Errors{errors.New("db.mongodb is required when db.type is mongodb")}
+		}
+	case c.Mongodb != nil:
+		logger.CfgLog.Warnln("configuration.mongodb is deprecated, use configuration.db " +
+			"(type: mongodb, mongodb: {name, url})")
+		c.Db = &DbConfig{Type: "mongodb", Mongodb: c.Mongodb}
+	default:
+		return false, govalidator.Errors{errors.New("configuration.db is required")}
+	}
+	c.Mongodb = nil
 
 	result, err := govalidator.ValidateStruct(c)
 	return result, appendInvalid(err)

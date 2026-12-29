@@ -8,6 +8,11 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:7.0
+        ports:
+          - 27017:27017
     strategy:
       matrix:
         go: [ '1.26.2' ]
@@ -23,4 +28,13 @@ jobs:
       run: go build -v ./...
 
     - name: Test
+      env:
+        # Runs the internal/db contract tests against the mongo service.
+        MONGODB_URL: mongodb://127.0.0.1:27017
       run: go test -v ./...
+
+    - name: Check database mocks
+      run: |
+        go install go.uber.org/mock/mockgen@v0.6.0
+        go generate ./backend/internal/db
+        git diff --exit-code -- backend/internal/db/mocks
