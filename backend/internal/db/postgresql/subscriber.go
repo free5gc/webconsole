@@ -38,7 +38,8 @@ const (
 // Conditions on the policy tables shared with PCF and CHF, which have no
 // generated columns. A charging record without ratingGroup is the template
 // webconsole writes; PCF copies it with a ratingGroup when a session starts,
-// and CHF updates the copy's quota. Webconsole only ever changes templates.
+// and CHF debits the copy's quota. Webconsole writes and deletes templates only;
+// on a copy it changes nothing but the quota (rechargeSessions).
 const (
 	owner      = "doc ->> 'ueId' = $1 AND doc ->> 'servingPlmnId' = $2"
 	owners     = "(doc ->> 'ueId', doc ->> 'servingPlmnId') IN (SELECT * FROM unnest($1::text[], $2::text[]))"
@@ -50,6 +51,9 @@ const (
 	templateKey = owner + " AND doc ->> 'snssai' = $3 AND doc ->> 'dnn' = $4" +
 		" AND (doc -> 'qosRef' = to_jsonb($5::integer) OR ($5::integer = 0 AND doc -> 'qosRef' IS NULL))" +
 		" AND doc ->> 'filter' = $6" + isTemplate
+	// sessionKey matches the copies PCF made of a template.
+	sessionKey = owner + " AND doc ->> 'snssai' = $3 AND doc ->> 'dnn' = $4 AND doc ->> 'filter' = $5" +
+		" AND doc ->> 'ratingGroup' IS NOT NULL"
 )
 
 func ueFields(ueId, tenantId string) db.Document {
@@ -204,32 +208,79 @@ func (p *webconsolePg) FindStaticIpCollision(ctx context.Context, q db.StaticIpQ
 // ---------------------------------------------------------------- write
 
 // CreateSubscriber stores the subscriber in one transaction.
-//
-// It never reports a RechargeEvent: webconsole only writes charging templates,
-// and the quota CHF uses lives in PCF's per-session copy, which keeps its
-// quota until the session ends.
 func (p *webconsolePg) CreateSubscriber(ctx context.Context, sub *db.SubscriberWrite) ([]db.RechargeEvent, error) {
-	return nil, p.inTx(ctx, func(tx pgx.Tx) error {
-		return p.writeSubscriber(ctx, tx, sub, false)
-	})
+	return p.storeSubscriber(ctx, sub, false)
 }
 
 // ReplaceSubscriber removes the flow rules, QoS flows and charging templates
 // of the subscriber, then writes it like CreateSubscriber, in one transaction.
-// Charging copies of running sessions are kept (they belong to PCF and CHF).
 func (p *webconsolePg) ReplaceSubscriber(ctx context.Context, sub *db.SubscriberWrite) ([]db.RechargeEvent, error) {
-	return nil, p.inTx(ctx, func(tx pgx.Tx) error {
-		return p.writeSubscriber(ctx, tx, sub, true)
-	})
+	return p.storeSubscriber(ctx, sub, true)
 }
 
-// writeSubscriber writes the records in the order of the MongoDB implementation.
+func (p *webconsolePg) storeSubscriber(
+	ctx context.Context, sub *db.SubscriberWrite, replace bool,
+) ([]db.RechargeEvent, error) {
+	var events []db.RechargeEvent
+	err := p.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockUes(ctx, tx, sub.UeId); err != nil {
+			return err
+		}
+		previous, err := list(ctx, tx, tableCharging, owner+isTemplate, sub.UeId, sub.ServingPlmnId)
+		if err != nil {
+			return err
+		}
+		if err = p.writeSubscriber(ctx, tx, sub, replace); err != nil {
+			return err
+		}
+		// Last, so the rows CHF debits are locked only until the commit.
+		events, err = rechargeSessions(ctx, tx, sub.SubscriberKey, db.OnlineQuotaChanges(previous, sub.ChargingData))
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+// rechargeSessions replaces the balance of the sessions charged from the
+// changed templates. CHF debits with compare-and-swap on the quota, so a debit
+// it is writing at the same time fails and is retried on the new balance.
+func rechargeSessions(
+	ctx context.Context, tx pgx.Tx, k db.SubscriberKey, changes []db.QuotaChange,
+) ([]db.RechargeEvent, error) {
+	var events []db.RechargeEvent
+	for _, change := range changes {
+		where := sessionKey
+		args := []any{k.UeId, k.ServingPlmnId, change.Snssai, change.Dnn, change.Filter, change.Quota}
+		// Session copies keep the qosRef of the template they were made from,
+		// which may differ from the renumbered one; match flows without it.
+		if change.Filter == "" {
+			where += " AND (doc -> 'qosRef' = to_jsonb($7::integer) OR ($7::integer = 0 AND doc -> 'qosRef' IS NULL))"
+			args = append(args, change.QosRef)
+		}
+		rows, err := tx.Query(ctx, "UPDATE "+tableCharging+
+			" SET doc = jsonb_set(doc, '{quota}', to_jsonb($6::text)) WHERE "+where+
+			" RETURNING (doc ->> 'ratingGroup')::integer", args...)
+		if err != nil {
+			return nil, err
+		}
+		ratingGroups, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+		if err != nil {
+			return nil, err
+		}
+		for _, rg := range ratingGroups {
+			events = append(events, db.RechargeEvent{UeId: k.UeId, RatingGroup: rg})
+		}
+	}
+	return events, nil
+}
+
+// writeSubscriber writes the records in the order of the MongoDB
+// implementation. The caller holds the lock of the UE.
 func (p *webconsolePg) writeSubscriber(ctx context.Context, tx pgx.Tx, sub *db.SubscriberWrite, replace bool) error {
 	k := sub.SubscriberKey
 	ue, plmn := k.UeId, k.ServingPlmnId
-	if err := lockUes(ctx, tx, ue); err != nil {
-		return err
-	}
 	if replace {
 		for _, d := range []struct{ table, where string }{
 			{tableFlowRule, owner}, {tableQosFlow, owner}, {tableCharging, owner + isTemplate},

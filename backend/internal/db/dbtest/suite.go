@@ -48,8 +48,8 @@ type Harness struct {
 	// return).
 	New func(t *testing.T) db.WebconsoleDbOperation
 	// AssignRatingGroup does what PCF does when a session starts on the
-	// charging record of ueId with this quota: it gives it ratingGroup, in
-	// the place this implementation's PCF keeps it.
+	// charging template of ueId with this quota: it stores a copy of it with
+	// ratingGroup.
 	AssignRatingGroup func(t *testing.T, ctx context.Context, ueId, quota string, ratingGroup int32)
 }
 
@@ -80,6 +80,12 @@ func RunSuite(t *testing.T, h Harness) {
 		{"DeleteSubscribersTenantScope", testDeleteSubscribersTenantScope},
 		{"ChargingData", func(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
 			testChargingData(t, ctx, s, h.AssignRatingGroup)
+		}},
+		{"RechargeSessions", func(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
+			testRechargeSessions(t, ctx, s, h.AssignRatingGroup)
+		}},
+		{"DeleteKeepsSessionCopies", func(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
+			testDeleteKeepsSessionCopies(t, ctx, s, h.AssignRatingGroup)
 		}},
 		{"FindStaticIpCollision", testFindStaticIpCollision},
 	}
@@ -981,13 +987,8 @@ func testChargingData(
 
 	online, err := s.ListChargingData(ctx, methodOnline)
 	require.NoError(t, err)
-	// Whether the record of the running session is still listed depends on
-	// where PCF keeps the ratingGroup: MongoDB sets it on the record (not
-	// listed), PostgreSQL on a copy (the record webconsole wrote is listed).
-	quotas := stringsOf(online, "quota")
-	assert.Subset(t, quotas, []string{"5000", "8000", "6000"},
-		"Online records without ratingGroup (missing or null)")
-	assert.Subset(t, []string{"5000", "7000", "8000", "6000"}, quotas, "only Online records")
+	assert.ElementsMatch(t, []string{"5000", "7000", "8000", "6000"}, stringsOf(online, "quota"),
+		"Online templates (ratingGroup missing or null), not the session copy")
 	for _, d := range online {
 		assert.Nil(t, d["ratingGroup"], "ListChargingData returns only records without ratingGroup")
 	}
@@ -1005,6 +1006,91 @@ func testChargingData(
 	requireNotFound(t, err, "GetChargingDataByRatingGroup unknown ratingGroup")
 	_, err = s.GetChargingDataByRatingGroup(ctx, ue2, 3)
 	requireNotFound(t, err, "GetChargingDataByRatingGroup of another UE")
+}
+
+// testRechargeSessions: a new quota on an online template replaces the balance
+// of the sessions charged from it, and only of those.
+func testRechargeSessions(
+	t *testing.T, ctx context.Context, s db.WebconsoleDbOperation,
+	assignRatingGroup func(t *testing.T, ctx context.Context, ueId, quota string, ratingGroup int32),
+) {
+	const ue, other = "imsi-208930000000001", "imsi-208930000000002"
+	write := func(op func(context.Context, *db.SubscriberWrite) ([]db.RechargeEvent, error),
+		ueId string, charging ...db.ChargingDataEntry,
+	) []db.RechargeEvent {
+		t.Helper()
+		sub := newSubscriber(ueId, "t1")
+		sub.ChargingData = charging
+		events, err := op(ctx, sub)
+		require.NoError(t, err)
+		data, err := s.GetSubscriber(ctx, key(ueId))
+		require.NoError(t, err)
+		require.Len(t, data.ChargingData, len(charging), "GetSubscriber returns the templates, not the session copies")
+		return events
+	}
+	balance := func(ueId string, ratingGroup int64, want string) {
+		t.Helper()
+		got, err := s.GetChargingDataByRatingGroup(ctx, ueId, ratingGroup)
+		require.NoError(t, err, "session copy %d kept", ratingGroup)
+		assert.Equal(t, want, got["quota"], "balance of session %d", ratingGroup)
+	}
+
+	// Slice-level qosRef 0 as older webconsoles stored it: without qosRef.
+	slice := sliceCharging(methodOnline, "1000", 0)
+	delete(slice.Doc, fieldQosRef)
+	require.Empty(t, write(s.CreateSubscriber, ue, slice,
+		flowCharging(methodOnline, "2000", filterA, 1), flowCharging(methodOnline, "3000", filterB, 2)))
+	require.Empty(t, write(s.CreateSubscriber, other, sliceCharging(methodOnline, "1000", 0)))
+	assignRatingGroup(t, ctx, ue, "1000", 1)
+	assignRatingGroup(t, ctx, ue, "2000", 2)
+	assignRatingGroup(t, ctx, ue, "3000", 3)
+	assignRatingGroup(t, ctx, other, "1000", 4)
+
+	// Only the slice-level quota changes.
+	events := write(s.CreateSubscriber, ue, sliceCharging(methodOnline, "1500", 0),
+		flowCharging(methodOnline, "2000", filterA, 1), flowCharging(methodOnline, "3000", filterB, 2))
+	assert.Equal(t, []db.RechargeEvent{{UeId: ue, RatingGroup: 1}}, events)
+	balance(ue, 1, "1500")
+	balance(ue, 2, "2000")
+	balance(ue, 3, "3000")
+
+	// Flow A is removed, so the frontend renumbers flow B from qosRef 2 to 1.
+	// The session of the removed flow keeps its balance.
+	events = write(s.ReplaceSubscriber, ue, sliceCharging(methodOnline, "1500", 0),
+		flowCharging(methodOnline, "3500", filterB, 1))
+	assert.Equal(t, []db.RechargeEvent{{UeId: ue, RatingGroup: 3}}, events)
+	balance(ue, 1, "1500")
+	balance(ue, 2, "2000")
+	balance(ue, 3, "3500")
+
+	// Offline charging has no balance to replace.
+	assert.Empty(t, write(s.ReplaceSubscriber, ue, sliceCharging(methodOffline, "0", 0)))
+	balance(ue, 1, "1500")
+	balance(other, 4, "1000")
+}
+
+// testDeleteKeepsSessionCopies: deleting a subscriber right after
+// deregistration must not remove the records SMF and CHF still need for final
+// charging.
+func testDeleteKeepsSessionCopies(
+	t *testing.T, ctx context.Context, s db.WebconsoleDbOperation,
+	assignRatingGroup func(t *testing.T, ctx context.Context, ueId, quota string, ratingGroup int32),
+) {
+	const ue1, ue2 = "imsi-208930000000001", "imsi-208930000000002"
+	for _, ue := range []string{ue1, ue2} {
+		mustCreate(t, ctx, s, newSubscriber(ue, "t1"))
+		assignRatingGroup(t, ctx, ue, "5000", 7)
+	}
+	require.NoError(t, s.DeleteSubscriber(ctx, key(ue1), db.TenantScope{}))
+	require.NoError(t, s.DeleteSubscribers(ctx, []db.SubscriberKey{key(ue2)}, db.TenantScope{}))
+	for _, ue := range []string{ue1, ue2} {
+		subscriberGone(t, ctx, s, key(ue))
+		_, err := s.GetChargingDataByRatingGroup(ctx, ue, 7)
+		assert.NoError(t, err, "session copy of %s left to PCF", ue)
+	}
+	templates, err := s.ListChargingData(ctx, methodOnline)
+	require.NoError(t, err)
+	assert.Empty(t, templates, "templates deleted")
 }
 
 func testFindStaticIpCollision(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {

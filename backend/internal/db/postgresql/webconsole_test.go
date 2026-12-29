@@ -256,56 +256,6 @@ func subscriberWith(ueId string, charging ...db.ChargingDataEntry) *db.Subscribe
 	}
 }
 
-// TestSessionCopyIsLeftToPcf: webconsole writes templates only. The copy PCF
-// made for a running session keeps its quota, and stays after the
-// subscriber is deleted; PCF and CHF own it.
-func TestSessionCopyIsLeftToPcf(t *testing.T) {
-	const ue = "imsi-208930000000001"
-	s := newStore(t)
-	ctx := t.Context()
-	events, err := s.CreateSubscriber(ctx, subscriberWith(ue, chargingEntry("1000")))
-	require.NoError(t, err)
-	require.Empty(t, events)
-	assignRatingGroup(t, ctx, ue, "1000", 42)
-
-	writes := []struct {
-		name  string
-		write func(db.WebconsoleDbOperation, context.Context, *db.SubscriberWrite) ([]db.RechargeEvent, error)
-		quota string
-	}{
-		{"CreateSubscriber", db.WebconsoleDbOperation.CreateSubscriber, "2000"},
-		{"ReplaceSubscriber", db.WebconsoleDbOperation.ReplaceSubscriber, "3000"},
-	}
-	for _, w := range writes {
-		name := w.name
-		events, err = w.write(s, ctx, subscriberWith(ue, chargingEntry(w.quota)))
-		require.NoError(t, err, name)
-		assert.Empty(t, events, "%s: no RechargeEvent on PostgreSQL", name)
-		got, getErr := s.GetChargingDataByRatingGroup(ctx, ue, 42)
-		require.NoError(t, getErr, "%s: session copy kept", name)
-		assert.Equal(t, "1000", got["quota"], "%s: session copy keeps its quota", name)
-	}
-
-	templates, err := s.ListChargingData(ctx, "Online")
-	require.NoError(t, err)
-	require.Len(t, templates, 1)
-	assert.Equal(t, "3000", templates[0]["quota"])
-
-	key := db.SubscriberKey{UeId: ue, ServingPlmnId: testPlmn}
-	sub, err := s.GetSubscriber(ctx, key)
-	require.NoError(t, err)
-	require.Len(t, sub.ChargingData, 1, "GetSubscriber returns the template, not the session copy")
-	assert.Equal(t, "3000", sub.ChargingData[0]["quota"])
-	assert.Nil(t, sub.ChargingData[0]["ratingGroup"])
-
-	require.NoError(t, s.DeleteSubscriber(ctx, key, db.TenantScope{}))
-	templates, err = s.ListChargingData(ctx, "Online")
-	require.NoError(t, err)
-	assert.Empty(t, templates)
-	_, err = s.GetChargingDataByRatingGroup(ctx, ue, 42)
-	assert.NoError(t, err, "session copy left to PCF")
-}
-
 // TestTenantScopeKeepsAuthenticationSubscription checks the UDR table the
 // interface cannot read back.
 func TestTenantScopeKeepsAuthenticationSubscription(t *testing.T) {

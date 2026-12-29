@@ -28,7 +28,6 @@ const (
 	collTenantData   = "tenantData"
 
 	testPlmn = "20893"
-	snssai   = "01010203"
 )
 
 var (
@@ -127,15 +126,18 @@ func TestWebconsoleContract(t *testing.T) {
 			s, _ := newStore(t)
 			return s
 		},
-		// PCF on MongoDB sets ratingGroup on the record webconsole wrote.
+		// PCF inserts a copy of the charging template with an int32 ratingGroup.
 		AssignRatingGroup: func(t *testing.T, ctx context.Context, ueId, quota string, ratingGroup int32) {
 			t.Helper()
 			_, testDb := connect(t)
-			res, err := testDb.Collection(collChargingData).UpdateOne(ctx,
-				bson.M{"ueId": ueId, "quota": quota},
-				bson.M{"$set": bson.M{"ratingGroup": ratingGroup}})
+			coll := testDb.Collection(collChargingData)
+			var doc bson.M
+			require.NoError(t, coll.FindOne(ctx, bson.M{"ueId": ueId, "quota": quota, "ratingGroup": nil}).Decode(&doc),
+				"charging template of %s with quota %s", ueId, quota)
+			delete(doc, "_id")
+			doc["ratingGroup"] = ratingGroup
+			_, err := coll.InsertOne(ctx, doc)
 			require.NoError(t, err)
-			require.EqualValues(t, 1, res.MatchedCount, "charging record of %s with quota %s", ueId, quota)
 		},
 	})
 }
@@ -160,20 +162,7 @@ func TestCloseThenReconnect(t *testing.T) {
 	assert.Equal(t, "alpha", got["tenantName"])
 }
 
-// chargingEntry is a slice-level charging record of snssai.
-func chargingEntry(quota string) db.ChargingDataEntry {
-	return db.ChargingDataEntry{
-		Doc: db.Document{
-			"snssai": snssai, "dnn": "", "filter": "", "qosRef": 1,
-			"chargingMethod": "Online", "quota": quota, "unitCost": "1",
-		},
-		Snssai: snssai,
-		QosRef: 1,
-		Quota:  quota,
-	}
-}
-
-func subscriberWith(ueId string, charging ...db.ChargingDataEntry) *db.SubscriberWrite {
+func subscriberWith(ueId string) *db.SubscriberWrite {
 	return &db.SubscriberWrite{
 		SubscriberKey:                 db.SubscriberKey{UeId: ueId, ServingPlmnId: testPlmn},
 		WebAuthenticationSubscription: db.Document{},
@@ -182,103 +171,6 @@ func subscriberWith(ueId string, charging ...db.ChargingDataEntry) *db.Subscribe
 		SmfSelectionData:              db.Document{},
 		AmPolicyData:                  db.Document{},
 		SmPolicyData:                  db.Document{},
-		ChargingData:                  charging,
-	}
-}
-
-// startSession stores the copy PCF makes of the subscriber's charging template
-// when a session starts: the same record with an int32 ratingGroup.
-func startSession(t *testing.T, testDb *mongo.Database, ueId string, ratingGroup int32) {
-	t.Helper()
-	coll := testDb.Collection(collChargingData)
-	var doc bson.M
-	require.NoError(t, coll.FindOne(t.Context(), bson.M{"ueId": ueId, "ratingGroup": nil}).Decode(&doc))
-	delete(doc, "_id")
-	doc["ratingGroup"] = ratingGroup
-	_, err := coll.InsertOne(t.Context(), doc)
-	require.NoError(t, err)
-}
-
-func TestRechargeEvent(t *testing.T) {
-	const ue = "imsi-208930000000001"
-	writers := []struct {
-		name  string
-		write func(db.WebconsoleDbOperation, context.Context, *db.SubscriberWrite) ([]db.RechargeEvent, error)
-	}{
-		{"CreateSubscriber", db.WebconsoleDbOperation.CreateSubscriber},
-		{"ReplaceSubscriber", db.WebconsoleDbOperation.ReplaceSubscriber},
-	}
-	for _, w := range writers {
-		// write stores quota, checks the events and that one template remains.
-		write := func(t *testing.T, s db.WebconsoleDbOperation, quota string, want []db.RechargeEvent) {
-			t.Helper()
-			events, err := w.write(s, t.Context(), subscriberWith(ue, chargingEntry(quota)))
-			require.NoError(t, err)
-			assert.Equal(t, want, events)
-			sub, err := s.GetSubscriber(t.Context(), db.SubscriberKey{UeId: ue, ServingPlmnId: testPlmn})
-			require.NoError(t, err)
-			require.Len(t, sub.ChargingData, 1, "the template, not the session copy")
-			assert.Equal(t, quota, sub.ChargingData[0]["quota"])
-			assert.Nil(t, sub.ChargingData[0]["ratingGroup"])
-		}
-		t.Run(w.name+"/QuotaChanged", func(t *testing.T) {
-			s, testDb := newStore(t)
-			write(t, s, "1000", nil)
-			startSession(t, testDb, ue, 42)
-			write(t, s, "2000", []db.RechargeEvent{{UeId: ue, RatingGroup: 42}})
-
-			got, err := s.GetChargingDataByRatingGroup(t.Context(), ue, 42)
-			require.NoError(t, err, "session copy kept")
-			assert.Equal(t, "2000", got["quota"], "session copy recharged")
-			assert.Equal(t, int32(42), got["ratingGroup"], "ratingGroup kept as int32")
-		})
-		t.Run(w.name+"/QuotaUnchanged", func(t *testing.T) {
-			s, testDb := newStore(t)
-			write(t, s, "1000", nil)
-			startSession(t, testDb, ue, 42)
-			_, err := testDb.Collection(collChargingData).UpdateOne(t.Context(),
-				bson.M{"ratingGroup": 42}, bson.M{"$set": bson.M{"quota": "400"}}) // debited by CHF
-			require.NoError(t, err)
-			write(t, s, "1000", nil)
-
-			got, err := s.GetChargingDataByRatingGroup(t.Context(), ue, 42)
-			require.NoError(t, err)
-			assert.Equal(t, "400", got["quota"], "balance left alone")
-		})
-		t.Run(w.name+"/NoSession", func(t *testing.T) {
-			s, _ := newStore(t)
-			write(t, s, "1000", nil)
-			write(t, s, "2000", nil)
-		})
-	}
-}
-
-// TestDeleteKeepsSessionCopies: deleting a subscriber right after deregistration
-// must not remove the records SMF and CHF still need for final charging.
-func TestDeleteKeepsSessionCopies(t *testing.T) {
-	const ue = "imsi-208930000000001"
-	key := db.SubscriberKey{UeId: ue, ServingPlmnId: testPlmn}
-	for name, del := range map[string]func(db.WebconsoleDbOperation, context.Context) error{
-		"DeleteSubscriber": func(s db.WebconsoleDbOperation, ctx context.Context) error {
-			return s.DeleteSubscriber(ctx, key, db.TenantScope{})
-		},
-		"DeleteSubscribers": func(s db.WebconsoleDbOperation, ctx context.Context) error {
-			return s.DeleteSubscribers(ctx, []db.SubscriberKey{key}, db.TenantScope{})
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			s, testDb := newStore(t)
-			_, err := s.CreateSubscriber(t.Context(), subscriberWith(ue, chargingEntry("1000")))
-			require.NoError(t, err)
-			startSession(t, testDb, ue, 42)
-			require.NoError(t, del(s, t.Context()))
-
-			templates, err := s.ListChargingData(t.Context(), "Online")
-			require.NoError(t, err)
-			assert.Empty(t, templates, "template deleted")
-			_, err = s.GetChargingDataByRatingGroup(t.Context(), ue, 42)
-			assert.NoError(t, err, "session copy left to PCF")
-		})
 	}
 }
 
