@@ -2,6 +2,7 @@ package WebUI
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,7 +16,8 @@ import (
 )
 
 // TestDbOperationNotifiesCHF: the handler notifies CHF of every session the DB
-// layer recharged, and hands it the charging templates as they are stored.
+// layer recharged, also when the write failed in part (MongoDB), and hands it
+// the charging templates as they are stored.
 func TestDbOperationNotifiesCHF(t *testing.T) {
 	const ueId, plmn = "imsi-208930000000001", "20893"
 	mockDb := mocks.NewMockWebconsoleDbOperation(gomock.NewController(t))
@@ -26,6 +28,7 @@ func TestDbOperationNotifiesCHF(t *testing.T) {
 	notified := make(chan db.RechargeEvent, 2)
 	sendChfRecharge = func(ue string, rg int32) { notified <- db.RechargeEvent{UeId: ue, RatingGroup: rg} }
 
+	failure := errors.New("one collection failed")
 	events := []db.RechargeEvent{{UeId: ueId, RatingGroup: 7}, {UeId: ueId, RatingGroup: 8}}
 	mockDb.EXPECT().ReplaceSubscriber(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, sub *db.SubscriberWrite) ([]db.RechargeEvent, error) {
@@ -35,12 +38,14 @@ func TestDbOperationNotifiesCHF(t *testing.T) {
 			require.Equal(t, 0, online.Doc["qosRef"], "qosRef 0 is stored")
 			require.Equal(t, "0", offline.Quota, "offline charging has no quota")
 			require.Equal(t, "0", offline.Doc["quota"])
-			return events, nil
+			return events, failure
 		})
-	dbOperation(t.Context(), ueId, plmn, "put", &SubsData{ChargingDatas: []ChargingData{
+	subsData := testSubsData()
+	subsData.ChargingDatas = []ChargingData{
 		{Snssai: "01010203", ChargingMethod: ChargingOnline, Quota: "1000"},
 		{Snssai: "01112233", ChargingMethod: ChargingOffline, Quota: "500"},
-	}}, nil, nil, false)
+	}
+	require.ErrorIs(t, dbOperation(t.Context(), ueId, plmn, "put", subsData, nil, nil, false), failure)
 	require.ElementsMatch(t, events, []db.RechargeEvent{<-notified, <-notified})
 }
 

@@ -16,9 +16,14 @@ type Document = map[string]interface{}
 var (
 	// ErrNotFound is returned by Get* methods when no record matches.
 	ErrNotFound = errors.New("db: not found")
-	// ErrAlreadyExists is for insert-only methods whose key is taken. Stage 1
-	// has none: every write upserts, as the code it replaces did.
+	// ErrAlreadyExists is returned by CreateSubscriber when the ueId is taken.
 	ErrAlreadyExists = errors.New("db: already exists")
+	// ErrGpsiInUse is returned by CreateSubscriber and ReplaceSubscriber when
+	// the GPSI is mapped to another UE.
+	ErrGpsiInUse = errors.New("db: gpsi already in use")
+	// ErrUnavailable is returned when connecting to a database that can't be
+	// reached or is still starting. Trying again later can succeed.
+	ErrUnavailable = errors.New("db: unavailable")
 )
 
 // DbType selects the implementation built by dbfactory.

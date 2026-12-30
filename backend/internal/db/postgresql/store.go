@@ -117,6 +117,17 @@ func insert(ctx context.Context, q querier, table string, doc db.Document) error
 	return err
 }
 
+// lockKey takes the advisory lock of key until the transaction ends. It works
+// before any row of the key exists.
+func lockKey(ctx context.Context, tx pgx.Tx, key ...any) error {
+	data, err := json.Marshal(key)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", string(data))
+	return err
+}
+
 // putOne is RestfulAPIPutOne: the first record matching where gets the
 // top-level fields of doc ($set), or doc is inserted when none matches.
 // Concurrent puts of the same key are serialized, so they never insert twice.
@@ -125,11 +136,7 @@ func putOne(ctx context.Context, tx pgx.Tx, table, where string, doc db.Document
 	if err != nil {
 		return err
 	}
-	lockKey, err := json.Marshal([]any{table, where, args})
-	if err != nil {
-		return err
-	}
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", string(lockKey)); err != nil {
+	if err = lockKey(ctx, tx, table, where, args); err != nil {
 		return err
 	}
 	var id int64
@@ -148,7 +155,7 @@ func putOne(ctx context.Context, tx pgx.Tx, table, where string, doc db.Document
 
 // mergePatch is RestfulAPIMergePatch: the first record matching where is
 // JSON-merge-patched (RFC 7386) and the result is $set on it, so top-level
-// fields the patch deletes stay stored. No matching record: nothing happens.
+// fields the patch deletes stay stored. No matching record: db.ErrNotFound.
 func mergePatch(ctx context.Context, tx pgx.Tx, table, where string, patch db.Document, args ...any) error {
 	patchData, err := encode(patch)
 	if err != nil {
@@ -161,7 +168,7 @@ func mergePatch(ctx context.Context, tx pgx.Tx, table, where string, patch db.Do
 	err = tx.QueryRow(ctx, "SELECT id, doc - '_id' FROM "+table+" WHERE "+where+" ORDER BY id LIMIT 1 FOR UPDATE",
 		args...).Scan(&id, &original)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return fmt.Errorf("patch %s: %w", table, db.ErrNotFound)
 	}
 	if err != nil {
 		return err

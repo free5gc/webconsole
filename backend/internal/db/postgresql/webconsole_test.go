@@ -5,14 +5,17 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -286,7 +289,8 @@ func TestTenantScopeKeepsAuthenticationSubscription(t *testing.T) {
 // TestSliceTemplateWithoutQosRef: webconsole's model omits qosRef 0, so a
 // slice-level template is stored without it. Writing the subscriber again
 // must update that template, not add a second one (PCF's template lookup
-// treats a missing qosRef as 0 too).
+// treats a missing qosRef as 0 too). The UE can be created again here because
+// deleting it in another PLMN removed its web authentication.
 func TestSliceTemplateWithoutQosRef(t *testing.T) {
 	const ue = "imsi-208930000000001"
 	s := newStore(t)
@@ -304,6 +308,8 @@ func TestSliceTemplateWithoutQosRef(t *testing.T) {
 	for _, quota := range []string{"1000", "2000"} {
 		_, err := s.CreateSubscriber(ctx, subscriberWith(ue, slice(quota)))
 		require.NoError(t, err)
+		require.NoError(t, s.DeleteSubscriber(ctx,
+			db.SubscriberKey{UeId: ue, ServingPlmnId: "46692"}, db.TenantScope{}))
 	}
 	templates, err := s.ListChargingData(ctx, "Online")
 	require.NoError(t, err)
@@ -316,7 +322,8 @@ func TestSliceTemplateWithoutQosRef(t *testing.T) {
 // and delete at the same time on overlapping subscribers: the same UE in two
 // PLMNs, and batches that list the same UEs in opposite orders. Without the
 // per-UE lock taken in sorted order, PostgreSQL aborts some of them with a
-// deadlock (SQLSTATE 40P01).
+// deadlock (SQLSTATE 40P01). A create can come right after another write of its
+// UE, and a patch right after a delete.
 func TestConcurrentSubscriberWritesDoNotDeadlock(t *testing.T) {
 	const ue1, ue2 = "imsi-208930000000001", "imsi-208930000000002"
 	const plmnA, plmnB = "20893", "46692"
@@ -326,6 +333,7 @@ func TestConcurrentSubscriberWritesDoNotDeadlock(t *testing.T) {
 
 	sub := func(ue, plmn string) *db.SubscriberWrite {
 		w := subscriberWith(ue, chargingEntry("1000"))
+		w.Gpsi = "msisdn-" + ue[len(ue)-10:]
 		w.ServingPlmnId = plmn
 		w.SmData = []db.SmDataEntry{{Doc: db.Document{"singleNssai": db.Document{"sst": 1, "sd": "010203"}}}}
 		w.FlowRules = []db.Document{{"filter": "1.1.1.1/32", "snssai": snssai, "dnn": "internet"}}
@@ -365,7 +373,11 @@ func TestConcurrentSubscriberWritesDoNotDeadlock(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for r := range rounds {
-				if err := op(); err != nil {
+				err := op()
+				if errors.Is(err, db.ErrAlreadyExists) || errors.Is(err, db.ErrNotFound) {
+					continue
+				}
+				if err != nil {
 					errs <- fmt.Errorf("op %d round %d: %w", i, r, err)
 					return
 				}
@@ -377,4 +389,180 @@ func TestConcurrentSubscriberWritesDoNotDeadlock(t *testing.T) {
 	for err := range errs {
 		t.Error(err)
 	}
+}
+
+// inParallel calls fn(0) .. fn(n-1), at most limit at a time, and returns the
+// number of calls that succeeded and that failed with want. Any other error
+// fails the test.
+func inParallel(t *testing.T, n, limit int, want error, fn func(i int) error) (succeeded, failed int) {
+	t.Helper()
+	var ok, refused atomic.Int32
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, limit)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			switch err := fn(i); {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, want):
+				refused.Add(1)
+			default:
+				t.Errorf("call %d: %v", i, err)
+			}
+		}()
+	}
+	wg.Wait()
+	return int(ok.Load()), int(refused.Load())
+}
+
+// TestConcurrentCreates: of several creates of one UE, or of several UEs with
+// one GPSI, exactly one succeeds.
+func TestConcurrentCreates(t *testing.T) {
+	ueId := func(i int) string { return fmt.Sprintf("imsi-20893%010d", i+1) }
+
+	t.Run("OneUe", func(t *testing.T) {
+		s := newStore(t)
+		succeeded, refused := inParallel(t, 8, 8, db.ErrAlreadyExists, func(i int) error {
+			sub := subscriberWith(ueId(0))
+			sub.Gpsi = fmt.Sprintf("msisdn-%d", i+1)
+			_, err := s.CreateSubscriber(t.Context(), sub)
+			return err
+		})
+		assert.Equal(t, 1, succeeded)
+		assert.Equal(t, 7, refused)
+	})
+	t.Run("OneGpsi", func(t *testing.T) {
+		s := newStore(t)
+		succeeded, refused := inParallel(t, 40, 6, db.ErrGpsiInUse, func(i int) error {
+			sub := subscriberWith(ueId(i))
+			sub.Gpsi = "msisdn-0900000001"
+			_, err := s.CreateSubscriber(t.Context(), sub)
+			return err
+		})
+		assert.Equal(t, 1, succeeded)
+		assert.Equal(t, 39, refused)
+		subs, err := s.ListSubscribers(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, subs, 1)
+	})
+}
+
+// TestFailedWriteStoresNothing: when the last record can't be written, the GPSI
+// and the records written before it are not stored either.
+func TestFailedWriteStoresNothing(t *testing.T) {
+	const ue, gpsi = "imsi-208930000000001", "msisdn-0900000001"
+	s := newStore(t)
+	ctx := t.Context()
+	for _, op := range []func(context.Context, *db.SubscriberWrite) ([]db.RechargeEvent, error){
+		s.CreateSubscriber, s.ReplaceSubscriber,
+	} {
+		sub := subscriberWith(ue, chargingEntry("1000"))
+		sub.Gpsi = gpsi
+		sub.SmPolicyData = db.Document{"bad": "\x00"} // jsonb can't store it
+		_, err := op(ctx, sub)
+		require.Error(t, err)
+		_, err = s.GetIdentityByGpsi(ctx, gpsi)
+		require.ErrorIs(t, err, db.ErrNotFound)
+		_, err = s.GetAmData(ctx, sub.SubscriberKey)
+		require.ErrorIs(t, err, db.ErrNotFound)
+	}
+}
+
+// TestPatchOfMissingRecordChangesNothing: smData, replaced before the missing
+// record is found, is rolled back.
+func TestPatchOfMissingRecordChangesNothing(t *testing.T) {
+	const ue = "imsi-208930000000001"
+	s := newStore(t)
+	ctx := t.Context()
+	sub := subscriberWith(ue)
+	sub.SmData = []db.SmDataEntry{{Doc: db.Document{"singleNssai": db.Document{"sst": 1}}}}
+	_, err := s.CreateSubscriber(ctx, sub)
+	require.NoError(t, err)
+	require.NoError(t, s.DeleteSubscriber(ctx, db.SubscriberKey{UeId: ue, ServingPlmnId: "46692"}, db.TenantScope{}))
+
+	require.ErrorIs(t, s.PatchSubscriber(ctx, &db.SubscriberPatch{SubscriberKey: sub.SubscriberKey}), db.ErrNotFound)
+	data, err := s.GetSubscriber(ctx, sub.SubscriberKey)
+	require.NoError(t, err)
+	assert.Len(t, data.SmData, 1)
+}
+
+// TestWriteFinishesWhenClientDisconnects: otherwise a new quota could be stored
+// without its RechargeEvent.
+func TestWriteFinishesWhenClientDisconnects(t *testing.T) {
+	const ue = "imsi-208930000000001"
+	s := newStore(t)
+	_, err := s.CreateSubscriber(t.Context(), subscriberWith(ue, chargingEntry("1000")))
+	require.NoError(t, err)
+	assignRatingGroup(t, t.Context(), ue, "1000", 7)
+
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	events, err := s.ReplaceSubscriber(gone, subscriberWith(ue, chargingEntry("2000")))
+	require.NoError(t, err)
+	assert.Equal(t, []db.RechargeEvent{{UeId: ue, RatingGroup: 7}}, events)
+}
+
+// listen starts a server that handles each connection with serve, and returns
+// its URL. serve closes the connection.
+func listen(t *testing.T, serve func(net.Conn)) string {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, listener.Close()) })
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go serve(conn)
+		}
+	}()
+	return "postgres://free5gc:s3cr3t-pw@" + listener.Addr().String() + "/free5gc?sslmode=disable"
+}
+
+// TestUnavailable: only errors that can go away by waiting are ErrUnavailable.
+func TestUnavailable(t *testing.T) {
+	answer := func(code string) func(net.Conn) {
+		return func(conn net.Conn) {
+			backend := pgproto3.NewBackend(conn, conn)
+			if _, err := backend.ReceiveStartupMessage(); err == nil {
+				backend.Send(&pgproto3.ErrorResponse{Severity: "FATAL", Code: code, Message: "test"})
+				_ = backend.Flush() //nolint:errcheck // the client reports a broken connection
+			}
+			_ = conn.Close() //nolint:errcheck // nothing left to send
+		}
+	}
+	for _, tt := range []struct {
+		name  string
+		url   func(t *testing.T) string
+		retry bool
+	}{
+		{"NothingListens", func(*testing.T) string { return "postgres://u:s3cr3t-pw@127.0.0.1:1/db?sslmode=disable" }, true},
+		{"Starting", func(t *testing.T) string { return listen(t, answer("57P03")) }, true},
+		{"NoAnswer", func(t *testing.T) string { return listen(t, func(net.Conn) {}) }, true},
+		{"WrongPassword", func(t *testing.T) string { return listen(t, answer("28P01")) }, false},
+		{"NoSuchDatabase", func(t *testing.T) string { return listen(t, answer("3D000")) }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			start := time.Now()
+			_, err := postgresql.NewWebconsole(t.Context(), &postgresql.Config{Url: tt.url(t)})
+			require.Error(t, err)
+			assert.Equal(t, tt.retry, errors.Is(err, db.ErrUnavailable), "%v", err)
+			assert.NotContains(t, err.Error(), "s3cr3t-pw")
+			assert.Less(t, time.Since(start), 10*time.Second)
+		})
+	}
+	t.Run("MissingSchema", func(t *testing.T) {
+		connect(t)
+		_, err := postgresql.NewWebconsole(t.Context(),
+			&postgresql.Config{Url: storeUrl, UdrSchema: udrSchema + "_missing"})
+		require.Error(t, err)
+		require.NotErrorIs(t, err, db.ErrUnavailable)
+	})
 }

@@ -70,20 +70,6 @@ func (mr *MockWebconsoleDbOperationMockRecorder) CreateSubscriber(ctx, sub any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateSubscriber", reflect.TypeOf((*MockWebconsoleDbOperation)(nil).CreateSubscriber), ctx, sub)
 }
 
-// DeleteIdentityData mocks base method.
-func (m *MockWebconsoleDbOperation) DeleteIdentityData(ctx context.Context, ueId string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteIdentityData", ctx, ueId)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// DeleteIdentityData indicates an expected call of DeleteIdentityData.
-func (mr *MockWebconsoleDbOperationMockRecorder) DeleteIdentityData(ctx, ueId any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteIdentityData", reflect.TypeOf((*MockWebconsoleDbOperation)(nil).DeleteIdentityData), ctx, ueId)
-}
-
 // DeleteProfile mocks base method.
 func (m *MockWebconsoleDbOperation) DeleteProfile(ctx context.Context, profileName string) error {
 	m.ctrl.T.Helper()
@@ -481,20 +467,6 @@ func (mr *MockWebconsoleDbOperationMockRecorder) PatchSubscriber(ctx, patch any)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PatchSubscriber", reflect.TypeOf((*MockWebconsoleDbOperation)(nil).PatchSubscriber), ctx, patch)
 }
 
-// PutIdentityData mocks base method.
-func (m *MockWebconsoleDbOperation) PutIdentityData(ctx context.Context, ueId, gpsi string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PutIdentityData", ctx, ueId, gpsi)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// PutIdentityData indicates an expected call of PutIdentityData.
-func (mr *MockWebconsoleDbOperationMockRecorder) PutIdentityData(ctx, ueId, gpsi any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PutIdentityData", reflect.TypeOf((*MockWebconsoleDbOperation)(nil).PutIdentityData), ctx, ueId, gpsi)
-}
-
 // PutProfile mocks base method.
 func (m *MockWebconsoleDbOperation) PutProfile(ctx context.Context, profileName string, profile db.Document) error {
 	m.ctrl.T.Helper()
@@ -603,20 +575,6 @@ func (m *MockWebconsoleSubscriberOperation) CreateSubscriber(ctx context.Context
 func (mr *MockWebconsoleSubscriberOperationMockRecorder) CreateSubscriber(ctx, sub any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateSubscriber", reflect.TypeOf((*MockWebconsoleSubscriberOperation)(nil).CreateSubscriber), ctx, sub)
-}
-
-// DeleteIdentityData mocks base method.
-func (m *MockWebconsoleSubscriberOperation) DeleteIdentityData(ctx context.Context, ueId string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteIdentityData", ctx, ueId)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// DeleteIdentityData indicates an expected call of DeleteIdentityData.
-func (mr *MockWebconsoleSubscriberOperationMockRecorder) DeleteIdentityData(ctx, ueId any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteIdentityData", reflect.TypeOf((*MockWebconsoleSubscriberOperation)(nil).DeleteIdentityData), ctx, ueId)
 }
 
 // DeleteSubscriber mocks base method.
@@ -794,20 +752,6 @@ func (m *MockWebconsoleSubscriberOperation) PatchSubscriber(ctx context.Context,
 func (mr *MockWebconsoleSubscriberOperationMockRecorder) PatchSubscriber(ctx, patch any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PatchSubscriber", reflect.TypeOf((*MockWebconsoleSubscriberOperation)(nil).PatchSubscriber), ctx, patch)
-}
-
-// PutIdentityData mocks base method.
-func (m *MockWebconsoleSubscriberOperation) PutIdentityData(ctx context.Context, ueId, gpsi string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PutIdentityData", ctx, ueId, gpsi)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// PutIdentityData indicates an expected call of PutIdentityData.
-func (mr *MockWebconsoleSubscriberOperationMockRecorder) PutIdentityData(ctx, ueId, gpsi any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PutIdentityData", reflect.TypeOf((*MockWebconsoleSubscriberOperation)(nil).PutIdentityData), ctx, ueId, gpsi)
 }
 
 // ReplaceSubscriber mocks base method.

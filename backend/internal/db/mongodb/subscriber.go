@@ -156,16 +156,7 @@ func (m *webconsoleMongo) ListAmDataByTenant(_ context.Context, tenantId string)
 }
 
 func (m *webconsoleMongo) GetIdentityByGpsi(_ context.Context, gpsi string) (db.Document, error) {
-	return getOne(collIdentityData, bson.M{"gpsi": gpsi})
-}
-
-func (m *webconsoleMongo) PutIdentityData(_ context.Context, ueId, gpsi string) error {
-	_, err := mongoapi.RestfulAPIPutOne(collIdentityData, ueFilter(ueId), bson.M{fieldUeId: ueId, "gpsi": gpsi})
-	return err
-}
-
-func (m *webconsoleMongo) DeleteIdentityData(_ context.Context, ueId string) error {
-	return mongoapi.RestfulAPIDeleteOne(collIdentityData, ueFilter(ueId))
+	return getOne(collIdentityData, bson.M{fieldGpsi: gpsi})
 }
 
 func (m *webconsoleMongo) FindStaticIpCollision(_ context.Context, q db.StaticIpQuery) ([]db.Document, error) {
@@ -190,7 +181,18 @@ func (m *webconsoleMongo) FindStaticIpCollision(_ context.Context, q db.StaticIp
 func (m *webconsoleMongo) CreateSubscriber(
 	ctx context.Context, sub *db.SubscriberWrite,
 ) ([]db.RechargeEvent, error) {
+	_, err := getOne(collWebAuthSubs, ueFilter(sub.UeId))
+	if err == nil {
+		return nil, db.ErrAlreadyExists
+	}
+	if !errors.Is(err, db.ErrNotFound) {
+		return nil, err
+	}
+	if err = checkGpsi(sub); err != nil {
+		return nil, err
+	}
 	ec := &errorCollector{}
+	ec.add(putGpsi(sub))
 	previous, err := getMany(collChargingData, templateFilter(keyFilter(sub.SubscriberKey)))
 	ec.add(err)
 	events := m.writeSubscriber(ctx, sub, previous, ec)
@@ -200,7 +202,11 @@ func (m *webconsoleMongo) CreateSubscriber(
 func (m *webconsoleMongo) ReplaceSubscriber(
 	ctx context.Context, sub *db.SubscriberWrite,
 ) ([]db.RechargeEvent, error) {
+	if err := checkGpsi(sub); err != nil {
+		return nil, err
+	}
 	ec := &errorCollector{}
+	ec.add(putGpsi(sub))
 	byKey := keyFilter(sub.SubscriberKey)
 	previous, err := getMany(collChargingData, templateFilter(byKey))
 	ec.add(err)
@@ -209,6 +215,32 @@ func (m *webconsoleMongo) ReplaceSubscriber(
 	ec.add(mongoapi.RestfulAPIDeleteMany(collChargingData, templateFilter(byKey)))
 	events := m.writeSubscriber(ctx, sub, previous, ec)
 	return events, ec.err()
+}
+
+// checkGpsi returns db.ErrGpsiInUse when the GPSI is mapped to another UE.
+func checkGpsi(sub *db.SubscriberWrite) error {
+	if !sub.HasUniqueGpsi() {
+		return nil
+	}
+	identity, err := getOneOrNil(collIdentityData, bson.M{fieldGpsi: sub.Gpsi})
+	if err != nil {
+		return err
+	}
+	if identity != nil && identity[fieldUeId] != sub.UeId {
+		return db.ErrGpsiInUse
+	}
+	return nil
+}
+
+// putGpsi maps the GPSI to the UE. It is written first, right after checkGpsi,
+// to keep the time in which another UE can take the same GPSI short.
+func putGpsi(sub *db.SubscriberWrite) error {
+	byUe := ueFilter(sub.UeId)
+	if sub.Gpsi == "" {
+		return mongoapi.RestfulAPIDeleteOne(collIdentityData, byUe)
+	}
+	_, err := mongoapi.RestfulAPIPutOne(collIdentityData, byUe, withFields(byUe, bson.M{fieldGpsi: sub.Gpsi}))
+	return err
 }
 
 // writeSubscriber is the "post" / "put" branch of the former WebUI.dbOperation,

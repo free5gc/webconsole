@@ -2,8 +2,9 @@ package postgresql
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -18,7 +19,11 @@ const (
 	fieldRatingGroup   = "ratingGroup"
 	fieldDnn           = "dnn"
 	fieldFilter        = "filter"
+	fieldGpsi          = "gpsi"
 )
+
+// storeTimeout limits storeSubscriber, which the client can't cancel.
+const storeTimeout = 10 * time.Second
 
 // Conditions on UDR's tables and webconsole_web_authentication, which have
 // generated ue_id / serving_plmn_id columns.
@@ -33,6 +38,7 @@ const (
 	byKeysTenant  = byKeys + " AND doc ->> 'tenantId' = $3"
 	webAuthTenant = byUe + " AND tenant_id = $2"
 	webAuthsScope = byUes + " AND tenant_id = $2"
+	byGpsi        = "gpsi = $1"
 )
 
 // Conditions on the policy tables shared with PCF and CHF, which have no
@@ -80,11 +86,7 @@ func lockUes(ctx context.Context, tx pgx.Tx, ueIds ...string) error {
 	sorted := slices.Clone(ueIds)
 	slices.Sort(sorted)
 	for _, ue := range slices.Compact(sorted) {
-		key, err := json.Marshal([]string{"webconsole subscriber", ue})
-		if err != nil {
-			return err
-		}
-		if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", string(key)); err != nil {
+		if err := lockKey(ctx, tx, "webconsole subscriber", ue); err != nil {
 			return err
 		}
 	}
@@ -180,17 +182,7 @@ func (p *webconsolePg) ListAmDataByTenant(ctx context.Context, tenantId string) 
 }
 
 func (p *webconsolePg) GetIdentityByGpsi(ctx context.Context, gpsi string) (db.Document, error) {
-	return getOne(ctx, p.pool, p.udr.identity, "gpsi = $1", gpsi)
-}
-
-func (p *webconsolePg) PutIdentityData(ctx context.Context, ueId, gpsi string) error {
-	return p.inTx(ctx, func(tx pgx.Tx) error {
-		return putOne(ctx, tx, p.udr.identity, byUe, db.Document{fieldUeId: ueId, "gpsi": gpsi}, ueId)
-	})
-}
-
-func (p *webconsolePg) DeleteIdentityData(ctx context.Context, ueId string) error {
-	return deleteOne(ctx, p.pool, p.udr.identity, byUe, ueId)
+	return getOne(ctx, p.pool, p.udr.identity, byGpsi, gpsi)
 }
 
 func (p *webconsolePg) FindStaticIpCollision(ctx context.Context, q db.StaticIpQuery) ([]db.Document, error) {
@@ -221,9 +213,21 @@ func (p *webconsolePg) ReplaceSubscriber(ctx context.Context, sub *db.Subscriber
 func (p *webconsolePg) storeSubscriber(
 	ctx context.Context, sub *db.SubscriberWrite, replace bool,
 ) ([]db.RechargeEvent, error) {
+	// A client that disconnects during the commit must not make the caller miss
+	// the events of a subscriber that was stored.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
+	defer cancel()
 	var events []db.RechargeEvent
 	err := p.inTx(ctx, func(tx pgx.Tx) error {
 		if err := lockUes(ctx, tx, sub.UeId); err != nil {
+			return err
+		}
+		if !replace {
+			if err := checkNewUe(ctx, tx, sub.UeId); err != nil {
+				return err
+			}
+		}
+		if err := p.putGpsi(ctx, tx, sub); err != nil {
 			return err
 		}
 		previous, err := list(ctx, tx, tableCharging, owner+isTemplate, sub.UeId, sub.ServingPlmnId)
@@ -241,6 +245,42 @@ func (p *webconsolePg) storeSubscriber(
 		return nil, err
 	}
 	return events, nil
+}
+
+// checkNewUe returns db.ErrAlreadyExists when the UE has a web authentication
+// record. The caller holds the lock of the UE.
+func checkNewUe(ctx context.Context, tx pgx.Tx, ueId string) error {
+	_, err := getOne(ctx, tx, tableWebAuth, byUe, ueId)
+	if err == nil {
+		return db.ErrAlreadyExists
+	}
+	if errors.Is(err, db.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// putGpsi maps the GPSI to the UE, or returns db.ErrGpsiInUse when another UE
+// has it. The lock of the UE, which the caller holds, doesn't stop two UEs from
+// taking one GPSI, so the GPSI is locked too. Always in this order, and one
+// GPSI per transaction, so these locks can't deadlock.
+func (p *webconsolePg) putGpsi(ctx context.Context, tx pgx.Tx, sub *db.SubscriberWrite) error {
+	if sub.Gpsi == "" {
+		return deleteOne(ctx, tx, p.udr.identity, byUe, sub.UeId)
+	}
+	if sub.HasUniqueGpsi() {
+		if err := lockKey(ctx, tx, "webconsole gpsi", sub.Gpsi); err != nil {
+			return err
+		}
+		identity, err := getOneOrNil(ctx, tx, p.udr.identity, byGpsi, sub.Gpsi)
+		if err != nil {
+			return err
+		}
+		if identity != nil && identity[fieldUeId] != sub.UeId {
+			return db.ErrGpsiInUse
+		}
+	}
+	return putOne(ctx, tx, p.udr.identity, byUe, db.Document{fieldUeId: sub.UeId, fieldGpsi: sub.Gpsi}, sub.UeId)
 }
 
 // rechargeSessions replaces the balance of the sessions charged from the
@@ -352,7 +392,8 @@ func writeChargingTemplate(ctx context.Context, tx pgx.Tx, k db.SubscriberKey, c
 		k.UeId, k.ServingPlmnId, cd.Snssai, dnn, cd.QosRef, filter)
 }
 
-// PatchSubscriber applies the patch in one transaction.
+// PatchSubscriber applies the patch in one transaction: when a record to patch
+// is missing, nothing is changed.
 func (p *webconsolePg) PatchSubscriber(ctx context.Context, patch *db.SubscriberPatch) error {
 	k := patch.SubscriberKey
 	ue, plmn := k.UeId, k.ServingPlmnId

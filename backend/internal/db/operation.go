@@ -36,14 +36,20 @@ type WebconsoleSubscriberOperation interface {
 	// Missing records are left nil (documents) or empty (lists); it never
 	// returns ErrNotFound, callers check amData first. Stops at the first error.
 	GetSubscriber(ctx context.Context, key SubscriberKey) (*SubscriberData, error)
-	// GetWebAuthenticationSubscription is used to detect an existing ueId.
+	// GetWebAuthenticationSubscription returns the record that makes a ueId
+	// taken (see CreateSubscriber).
 	GetWebAuthenticationSubscription(ctx context.Context, ueId string) (Document, error)
 	// GetSmPolicyData returns the policyData.ues.smData record of ueId; PATCH
 	// reads it to merge S-NSSAI entries before writing.
 	GetSmPolicyData(ctx context.Context, ueId string) (Document, error)
 
-	// CreateSubscriber writes a subscriber. Like the code it replaces, it
-	// upserts: an existing subscriber is overwritten, not rejected.
+	// CreateSubscriber writes a new subscriber and its GPSI. It changes nothing
+	// and returns ErrAlreadyExists when the ueId has a
+	// webAuthenticationSubscription, in any PLMN, or else ErrGpsiInUse when the
+	// GPSI is mapped to another UE. Only an implementation with transactions
+	// guarantees both when several subscribers are written at the same time.
+	//
+	// Other records the ueId still has (say, in a second PLMN) are overwritten.
 	//
 	// Charging data is written as templates (records without ratingGroup). PCF
 	// copies a template per session and CHF debits the copy. When the quota of
@@ -51,9 +57,12 @@ type WebconsoleSubscriberOperation interface {
 	// of the sessions charged from it, and a RechargeEvent is returned for each.
 	CreateSubscriber(ctx context.Context, sub *SubscriberWrite) ([]RechargeEvent, error)
 	// ReplaceSubscriber removes the flow rules, QoS flows and charging
-	// templates of the subscriber, then writes it like CreateSubscriber.
+	// templates of the subscriber, then writes it like CreateSubscriber. The
+	// ueId may exist or not; ErrGpsiInUse is returned as by CreateSubscriber.
 	ReplaceSubscriber(ctx context.Context, sub *SubscriberWrite) ([]RechargeEvent, error)
-	// PatchSubscriber stops at the first error.
+	// PatchSubscriber stops at the first error. A record to patch that does not
+	// exist is an error, except smData, which is always replaced, and
+	// smPolicyData when ReplaceSmPolicyData is set.
 	PatchSubscriber(ctx context.Context, patch *SubscriberPatch) error
 	// DeleteSubscriber deletes one subscriber from the 11 collections. Session
 	// copies of charging templates are kept: PCF owns them until final charging
@@ -73,10 +82,6 @@ type WebconsoleSubscriberOperation interface {
 
 	// GetIdentityByGpsi returns the identityData record mapping gpsi to ueId.
 	GetIdentityByGpsi(ctx context.Context, gpsi string) (Document, error)
-	// PutIdentityData upserts the gpsi of ueId.
-	PutIdentityData(ctx context.Context, ueId, gpsi string) error
-	// DeleteIdentityData removes the identityData record of ueId.
-	DeleteIdentityData(ctx context.Context, ueId string) error
 
 	// FindStaticIpCollision returns smData records of other UEs on the slice.
 	FindStaticIpCollision(ctx context.Context, q StaticIpQuery) ([]Document, error)

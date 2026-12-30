@@ -68,11 +68,13 @@ func RunSuite(t *testing.T, h Harness) {
 		{"Users", testUsers},
 		{"DeleteTenantCascades", testDeleteTenantCascades},
 		{"EnsureAdmin", testEnsureAdmin},
-		{"IdentityData", testIdentityData},
+		{"Gpsi", testGpsi},
+		{"CreateExistingSubscriber", testCreateExistingSubscriber},
 		{"CreateSubscriberRoundTrip", testCreateSubscriberRoundTrip},
 		{"CreateSubscriberWithoutTenant", testCreateSubscriberWithoutTenant},
 		{"ReplaceSubscriberClearsOldRows", testReplaceSubscriberClearsOldRows},
 		{"PatchSubscriber", testPatchSubscriber},
+		{"PatchMissingRecord", testPatchMissingRecord},
 		{"InputDocuments", testInputDocuments},
 		{"DeleteSubscriber", testDeleteSubscriber},
 		{"DeleteSubscriberTenantScope", testDeleteSubscriberTenantScope},
@@ -210,6 +212,12 @@ func newSubscriber(ueId, tenantId string) *db.SubscriberWrite {
 			flowCharging(methodOnline, "5000", filterA, 1),
 		},
 	}
+}
+
+// withGpsi sets the GPSI of sub.
+func withGpsi(sub *db.SubscriberWrite, gpsi string) *db.SubscriberWrite {
+	sub.Gpsi = gpsi
+	return sub
 }
 
 func emptyPatch(ueId, tenantId string) *db.SubscriberPatch {
@@ -424,7 +432,6 @@ func testEmptyStore(t *testing.T, ctx context.Context, s db.WebconsoleDbOperatio
 	// Deleting what does not exist is not an error.
 	require.NoError(t, s.DeleteSubscriber(ctx, k, db.TenantScope{}), "DeleteSubscriber")
 	require.NoError(t, s.DeleteSubscribers(ctx, []db.SubscriberKey{k}, db.TenantScope{}), "DeleteSubscribers")
-	require.NoError(t, s.DeleteIdentityData(ctx, k.UeId), "DeleteIdentityData")
 	require.NoError(t, s.DeleteTenant(ctx, "t1"), "DeleteTenant")
 	require.NoError(t, s.DeleteUser(ctx, "t1", "u1"), "DeleteUser")
 	require.NoError(t, s.DeleteProfile(ctx, "p1"), "DeleteProfile")
@@ -620,28 +627,88 @@ func testEnsureAdmin(t *testing.T, ctx context.Context, s db.WebconsoleDbOperati
 	require.NoError(t, err, "non-admin user kept")
 }
 
-func testIdentityData(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
-	const ue, gpsi1, gpsi2 = "imsi-208930000000001", "msisdn-0900000001", "msisdn-0900000002"
-	require.NoError(t, s.PutIdentityData(ctx, ue, gpsi1))
-	got, err := s.GetIdentityByGpsi(ctx, gpsi1)
-	require.NoError(t, err)
-	assert.Equal(t, ue, got["ueId"])
-	assert.Equal(t, gpsi1, got["gpsi"])
+// testGpsi: a subscriber is stored with its GPSI, which no other UE can take.
+func testGpsi(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
+	const ue, other = "imsi-208930000000001", "imsi-208930000000002"
+	const gpsi1, gpsi2 = "msisdn-0900000001", "msisdn-0900000002"
+	requireOwner := func(gpsi, want string) {
+		t.Helper()
+		got, err := s.GetIdentityByGpsi(ctx, gpsi)
+		require.NoError(t, err)
+		assert.Equal(t, want, got["ueId"])
+		assert.Equal(t, gpsi, got["gpsi"])
+	}
+	mustReplace := func(ueId, gpsi string) {
+		t.Helper()
+		_, err := s.ReplaceSubscriber(ctx, withGpsi(newSubscriber(ueId, "t1"), gpsi))
+		require.NoError(t, err, "ReplaceSubscriber %s with %q", ueId, gpsi)
+	}
 
-	// PutIdentityData upserts by ueId.
-	require.NoError(t, s.PutIdentityData(ctx, ue, gpsi2))
+	mustCreate(t, ctx, s, withGpsi(newSubscriber(ue, "t1"), gpsi1))
+	requireOwner(gpsi1, ue)
+
+	// Another UE can't take it, and nothing of that UE is stored.
+	for _, op := range []func(context.Context, *db.SubscriberWrite) ([]db.RechargeEvent, error){
+		s.CreateSubscriber, s.ReplaceSubscriber,
+	} {
+		_, err := op(ctx, withGpsi(newSubscriber(other, "t1"), gpsi1))
+		require.ErrorIs(t, err, db.ErrGpsiInUse)
+		subscriberGone(t, ctx, s, key(other))
+		requireOwner(gpsi1, ue)
+	}
+
+	// The UE itself can keep it, or change it, which frees the old one.
+	mustReplace(ue, gpsi1)
+	requireOwner(gpsi1, ue)
+	mustReplace(ue, gpsi2)
+	requireOwner(gpsi2, ue)
+	mustCreate(t, ctx, s, withGpsi(newSubscriber(other, "t1"), gpsi1))
+	requireOwner(gpsi1, other)
+
+	// Any number of UEs can be without MSISDN.
+	mustReplace(ue, db.NoMsisdn)
+	mustReplace(other, db.NoMsisdn)
+	_, err := s.GetIdentityByGpsi(ctx, gpsi1)
+	requireNotFound(t, err, "GetIdentityByGpsi of a replaced GPSI")
+
+	// No GPSI removes the stored one.
+	mustReplace(ue, gpsi1)
+	mustReplace(ue, "")
 	_, err = s.GetIdentityByGpsi(ctx, gpsi1)
-	requireNotFound(t, err, "GetIdentityByGpsi old gpsi")
-	got, err = s.GetIdentityByGpsi(ctx, gpsi2)
-	require.NoError(t, err)
-	assert.Equal(t, ue, got["ueId"])
+	requireNotFound(t, err, "GetIdentityByGpsi of a removed GPSI")
+}
 
-	require.NoError(t, s.PutIdentityData(ctx, "imsi-208930000000002", "msisdn-0900000003"))
-	require.NoError(t, s.DeleteIdentityData(ctx, ue))
-	_, err = s.GetIdentityByGpsi(ctx, gpsi2)
-	requireNotFound(t, err, "GetIdentityByGpsi after DeleteIdentityData")
-	_, err = s.GetIdentityByGpsi(ctx, "msisdn-0900000003")
-	require.NoError(t, err, "other UE's identity kept")
+// testCreateExistingSubscriber: a ueId can be created once, in one PLMN. The
+// second attempt changes nothing, and it is reported before a GPSI in use.
+func testCreateExistingSubscriber(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
+	const ue, other = "imsi-208930000000001", "imsi-208930000000002"
+	mustCreate(t, ctx, s, withGpsi(newSubscriber(ue, "t1"), "msisdn-0900000001"))
+	mustCreate(t, ctx, s, withGpsi(newSubscriber(other, "t1"), "msisdn-0900000002"))
+
+	for _, plmn := range []string{testPlmn, otherPlmn} {
+		for _, gpsi := range []string{"msisdn-0900000002", "msisdn-0900000003"} {
+			again := withGpsi(newSubscriber(ue, "t2"), gpsi)
+			again.ServingPlmnId = plmn
+			again.SmData = nil
+			_, err := s.CreateSubscriber(ctx, again)
+			require.ErrorIs(t, err, db.ErrAlreadyExists)
+		}
+	}
+	subscriberPresent(t, ctx, s, key(ue))
+	_, err := s.GetAmDataByTenant(ctx, "t1", ue)
+	require.NoError(t, err, "tenant kept")
+	_, err = s.GetAmData(ctx, db.SubscriberKey{UeId: ue, ServingPlmnId: otherPlmn})
+	requireNotFound(t, err, "amData in the other PLMN")
+	identity, err := s.GetIdentityByGpsi(ctx, "msisdn-0900000001")
+	require.NoError(t, err, "GPSI kept")
+	assert.Equal(t, ue, identity["ueId"])
+
+	// Replacing it in another PLMN adds it there.
+	second := withGpsi(newSubscriber(ue, "t1"), "msisdn-0900000001")
+	second.ServingPlmnId = otherPlmn
+	_, err = s.ReplaceSubscriber(ctx, second)
+	require.NoError(t, err)
+	subscriberPresent(t, ctx, s, db.SubscriberKey{UeId: ue, ServingPlmnId: otherPlmn})
 }
 
 func testCreateSubscriberRoundTrip(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
@@ -839,6 +906,26 @@ func testPatchSubscriber(t *testing.T, ctx context.Context, s db.WebconsoleDbOpe
 	assert.NotNil(t, path(smPolicy, "smPolicySnssaiData", snssaiB), "replace writes the new entry")
 }
 
+// testPatchMissingRecord: a patch doesn't skip a record that is not stored.
+func testPatchMissingRecord(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
+	const ue = "imsi-208930000000001"
+	require.Error(t, s.PatchSubscriber(ctx, emptyPatch(ue, "t1")), "unknown subscriber")
+	subscriberGone(t, ctx, s, key(ue))
+
+	// Deleting the subscriber in one of its two PLMNs removes the records it has
+	// once per UE, such as the authentication data.
+	mustCreate(t, ctx, s, newSubscriber(ue, "t1"))
+	second := newSubscriber(ue, "t1")
+	second.ServingPlmnId = otherPlmn
+	_, err := s.ReplaceSubscriber(ctx, second)
+	require.NoError(t, err)
+	require.NoError(t, s.DeleteSubscriber(ctx, key(ue), db.TenantScope{}))
+
+	p := emptyPatch(ue, "t1")
+	p.ServingPlmnId = otherPlmn
+	require.Error(t, s.PatchSubscriber(ctx, p), "authentication data missing")
+}
+
 // testInputDocuments: writes accept nil documents and never modify the
 // documents they are given.
 func testInputDocuments(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
@@ -879,10 +966,8 @@ func testInputDocuments(t *testing.T, ctx context.Context, s db.WebconsoleDbOper
 
 func testDeleteSubscriber(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
 	const ue1, ue2 = "imsi-208930000000001", "imsi-208930000000002"
-	mustCreate(t, ctx, s, newSubscriber(ue1, "t1"))
-	mustCreate(t, ctx, s, newSubscriber(ue2, "t1"))
-	require.NoError(t, s.PutIdentityData(ctx, ue1, "msisdn-0900000001"))
-	require.NoError(t, s.PutIdentityData(ctx, ue2, "msisdn-0900000002"))
+	mustCreate(t, ctx, s, withGpsi(newSubscriber(ue1, "t1"), "msisdn-0900000001"))
+	mustCreate(t, ctx, s, withGpsi(newSubscriber(ue2, "t1"), "msisdn-0900000002"))
 
 	require.NoError(t, s.DeleteSubscriber(ctx, key(ue1), db.TenantScope{}))
 	subscriberGone(t, ctx, s, key(ue1))
@@ -919,8 +1004,7 @@ func testDeleteSubscriberTenantScope(t *testing.T, ctx context.Context, s db.Web
 func testDeleteSubscribers(t *testing.T, ctx context.Context, s db.WebconsoleDbOperation) {
 	const ue1, ue2, ue3 = "imsi-208930000000001", "imsi-208930000000002", "imsi-208930000000003"
 	for _, ue := range []string{ue1, ue2, ue3} {
-		mustCreate(t, ctx, s, newSubscriber(ue, "t1"))
-		require.NoError(t, s.PutIdentityData(ctx, ue, "msisdn-"+ue[len(ue)-10:]))
+		mustCreate(t, ctx, s, withGpsi(newSubscriber(ue, "t1"), "msisdn-"+ue[len(ue)-10:]))
 	}
 
 	require.NoError(t, s.DeleteSubscribers(ctx, nil, db.TenantScope{}), "empty list")
@@ -1046,7 +1130,9 @@ func testRechargeSessions(
 	assignRatingGroup(t, ctx, ue, "3000", 3)
 	assignRatingGroup(t, ctx, other, "1000", 4)
 
-	// Only the slice-level quota changes.
+	// Only the slice-level quota changes. The subscriber can be created again
+	// because deleting it in another PLMN removed its authentication data.
+	require.NoError(t, s.DeleteSubscriber(ctx, db.SubscriberKey{UeId: ue, ServingPlmnId: otherPlmn}, db.TenantScope{}))
 	events := write(s.CreateSubscriber, ue, sliceCharging(methodOnline, "1500", 0),
 		flowCharging(methodOnline, "2000", filterA, 1), flowCharging(methodOnline, "3000", filterB, 2))
 	assert.Equal(t, []db.RechargeEvent{{UeId: ue, RatingGroup: 1}}, events)

@@ -18,8 +18,10 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/free5gc/webconsole/backend/internal/db"
@@ -34,6 +36,13 @@ const udrSchemaVersion = 1
 // schemaLock is the advisory lock PCF and CHF take while creating the shared
 // policy tables; webconsole takes the same one.
 const schemaLock = 50050405
+
+// connectTimeout limits the first connection, so that a caller can try again
+// when the server doesn't answer.
+const connectTimeout = 3 * time.Second
+
+// cannotConnectNow is the SQLSTATE of a server that is starting or stopping.
+const cannotConnectNow = "57P03"
 
 //go:embed schema.sql
 var schema string
@@ -91,6 +100,8 @@ type webconsolePg struct {
 var _ db.WebconsoleDbOperation = (*webconsolePg)(nil)
 
 // NewWebconsole connects, checks UDR's schema and creates webconsole's tables.
+// The error is a db.ErrUnavailable when the server can't be reached or is still
+// starting.
 func NewWebconsole(ctx context.Context, cfg *Config) (db.WebconsoleDbOperation, error) {
 	if cfg == nil || cfg.Url == "" {
 		return nil, errors.New("postgresql url is required")
@@ -115,9 +126,26 @@ func NewWebconsole(ctx context.Context, cfg *Config) (db.WebconsoleDbOperation, 
 	return &webconsolePg{pool: pool, udr: newUdrTables(udrSchema)}, nil
 }
 
-func setUp(ctx context.Context, pool *pgxpool.Pool, udrSchema string, ensureIndexes bool) error {
-	if err := pool.Ping(ctx); err != nil {
+// connect makes the first connection.
+func connect(ctx context.Context, pool *pgxpool.Pool) error {
+	pingCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	err := pool.Ping(pingCtx)
+	if err == nil {
+		return nil
+	}
+	// A server that answers with an error (wrong password, unknown database)
+	// gives the same answer next time, unless it is only starting.
+	var answer *pgconn.PgError
+	if ctx.Err() != nil || errors.As(err, &answer) && answer.Code != cannotConnectNow {
 		return fmt.Errorf("connect postgresql: %w", err)
+	}
+	return fmt.Errorf("connect postgresql: %w: %w", db.ErrUnavailable, err)
+}
+
+func setUp(ctx context.Context, pool *pgxpool.Pool, udrSchema string, ensureIndexes bool) error {
+	if err := connect(ctx, pool); err != nil {
+		return err
 	}
 	var version int
 	err := pool.QueryRow(ctx, "SELECT version FROM "+pgx.Identifier{udrSchema, udrVersionTable}.Sanitize()+

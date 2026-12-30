@@ -56,6 +56,9 @@ type SubscriberWrite struct {
 	// TenantId is written into authenticationSubscription,
 	// webAuthenticationSubscription and amData when not empty.
 	TenantId string
+	// Gpsi is stored as the GPSI of the UE (identityData); empty removes the
+	// stored one. No two UEs can have the same GPSI, except NoMsisdn.
+	Gpsi string
 
 	WebAuthenticationSubscription Document
 	AuthenticationSubscription    Document
@@ -67,6 +70,14 @@ type SubscriberWrite struct {
 	FlowRules                     []Document
 	QosFlows                      []Document
 	ChargingData                  []ChargingDataEntry
+}
+
+// NoMsisdn is the GPSI the frontend sends for a subscriber without MSISDN.
+const NoMsisdn = "msisdn-"
+
+// HasUniqueGpsi reports whether no other UE may have the same Gpsi.
+func (s *SubscriberWrite) HasUniqueGpsi() bool {
+	return s.Gpsi != "" && s.Gpsi != NoMsisdn
 }
 
 // SubscriberPatch is what PatchSubscriber merges into a subscriber.

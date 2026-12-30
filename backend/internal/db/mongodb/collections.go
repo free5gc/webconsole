@@ -30,6 +30,7 @@ const (
 	fieldUeId          = "ueId"
 	fieldServingPlmnId = "servingPlmnId"
 	fieldTenantId      = "tenantId"
+	fieldGpsi          = "gpsi"
 	fieldUserId        = "userId"
 	fieldEmail         = "email"
 	fieldProfileName   = "profileName"

@@ -17,6 +17,7 @@ import (
 	"github.com/free5gc/webconsole/backend/WebUI"
 	"github.com/free5gc/webconsole/backend/billing"
 	"github.com/free5gc/webconsole/backend/factory"
+	"github.com/free5gc/webconsole/backend/internal/db"
 	"github.com/free5gc/webconsole/backend/internal/db/dbfactory"
 	"github.com/free5gc/webconsole/backend/logger"
 	"github.com/free5gc/webconsole/backend/webui_context"
@@ -107,10 +108,13 @@ func (a *WebuiApp) Start(tlsKeyLogPath string) {
 	billingServer := factory.WebuiConfig.Configuration.BillingServer
 
 	// Connect to the database before anything that uses it.
-	dbOp, dbErr := dbfactory.NewWebconsoleDb(context.Background(), dbCfg)
+	dbOp, dbErr := connectDb(a.ctx, dbRetryInterval, dbRetryLimit,
+		func(ctx context.Context) (db.WebconsoleDbOperation, error) {
+			return dbfactory.NewWebconsoleDb(ctx, dbCfg)
+		})
 	if dbErr != nil {
-		logger.InitLog.Errorf("Server start err: %+v", dbErr)
-		return
+		// Exit with a non-zero code, so that a supervisor can restart webconsole.
+		logger.InitLog.Fatalf("Server start err: %+v", dbErr)
 	}
 	a.webuiCtx.DB = dbOp
 

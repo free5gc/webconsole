@@ -148,12 +148,11 @@ func setCorsHeader(c *gin.Context) {
 	c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, PATCH, DELETE")
 }
 
-func getMsisdn(gpsis interface{}) string { // select first msisdn from gpsis
+// getMsisdn returns the last MSISDN in gpsis, or "" when there is none.
+func getMsisdn(gpsis []string) string {
 	msisdn := ""
-	gpsisReflected := reflect.ValueOf(gpsis) // use reflect to range over interface{}
-	for i := 0; i < gpsisReflected.Len(); i++ {
-		gpsi := gpsisReflected.Index(i).Interface().(string) // transform type reflect.value to string
-		if strings.HasPrefix(gpsi, "msisdn-") {              // check if gpsi contain prefix "msisdn-"
+	for _, gpsi := range gpsis {
+		if strings.HasPrefix(gpsi, "msisdn-") {
 			msisdn = gpsi
 		}
 	}
@@ -881,8 +880,15 @@ func GetSubscribers(c *gin.Context) {
 		amData := entry.AmData
 		ueId := amData["ueId"]
 		servingPlmnId := amData["servingPlmnId"]
-		gpsi := getMsisdn(amData["gpsis"])
 		tenantId := amData["tenantId"]
+		var stored struct {
+			Gpsis []string `json:"gpsis"`
+		}
+		if err = json.Unmarshal(mapToByte(amData), &stored); err != nil {
+			logger.ProcLog.Errorf("GetSubscribers err: %+v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{})
+			return
+		}
 
 		var authSubsData AuthSub
 		if err = json.Unmarshal(mapToByte(entry.WebAuthenticationSubscription), &authSubsData); err != nil {
@@ -895,7 +901,7 @@ func GetSubscribers(c *gin.Context) {
 			tmp := SubsListIE{
 				PlmnID: servingPlmnId.(string),
 				UeId:   ueId.(string),
-				Gpsi:   gpsi,
+				Gpsi:   getMsisdn(stored.Gpsis),
 			}
 			subsList = append(subsList, tmp)
 		}
@@ -1247,6 +1253,24 @@ func smPolicyUpdate(stored map[string]interface{}, incoming models.Udr_DR_SmPoli
 	return result, nil
 }
 
+// Reject authentication data without a usable key (K, and OPc or OP, of 32 hex
+// digits each) before any subscriber collections are changed.
+// It returns the converted data.
+func validateSubscriberAuthForWrite(
+	c *gin.Context, subsData *SubsData,
+) (*models.Udr_DR_AuthenticationSubscription, bool) {
+	authSubs, err := WebAuthSubToModels(subsData.WebAuthenticationSubscription)
+	if err != nil {
+		// The error of an OP can contain it, so it is neither logged nor returned.
+		logger.ProcLog.Errorln("Subscriber authentication data can't be converted")
+		c.JSON(http.StatusBadRequest, gin.H{
+			"cause": "authentication data incorrect (needs K and OPc, or K and OP, of 32 hex digits each)",
+		})
+		return nil, false
+	}
+	return authSubs, true
+}
+
 func validateRequiredFlowCharging(subsData *SubsData) error {
 	for _, flow := range subsData.FlowRules {
 		if flow.ChargingRequired == nil || !*flow.ChargingRequired {
@@ -1324,14 +1348,10 @@ func PostSubscriberByID(c *gin.Context) {
 		})
 		return
 	}
-	gpsi := getMsisdn(toBsonM(subsData.AccessAndMobilitySubscriptionData)["gpsis"])
-	gpsiInt := 0
-	if gpsi != "" {
-		if len(gpsi) > 7 && gpsi[:7] == "msisdn-" { // case: MSISDN
-			gpsiInt, err = strconv.Atoi(gpsi[7:])
-		}
-
-		if err != nil {
+	gpsis := subsData.AccessAndMobilitySubscriptionData.Gpsis
+	gpsi := getMsisdn(gpsis)
+	if msisdn := strings.TrimPrefix(gpsi, "msisdn-"); msisdn != "" {
+		if _, err = strconv.Atoi(msisdn); err != nil {
 			logger.ProcLog.Errorf("PostSubscriberByID err: %+v", err)
 			c.JSON(http.StatusBadRequest, gin.H{
 				"cause": "gpsi format incorrect (now only support MSISDN format)",
@@ -1359,82 +1379,44 @@ func PostSubscriberByID(c *gin.Context) {
 	if !validateSubscriberSMPolicyForWrite(c, &subsData) {
 		return
 	}
+	if _, ok := validateSubscriberAuthForWrite(c, &subsData); !ok {
+		return
+	}
 
 	for i := 0; i < userNumberTemp; i++ {
 		ueId = fmt.Sprintf("imsi-%015d", ueIdTemp)
-		if gpsiInt != 0 {
-			if !validate(c.Request.Context(), ueId, gpsi) {
-				logger.ProcLog.Errorf("duplicate gpsi: %v", gpsi)
-				c.JSON(http.StatusBadRequest, gin.H{
-					"cause": "duplicate gpsi",
-				})
-				return
-			}
-			gpsiInt += 1
-		}
 		ueIdTemp += 1
 
-		subsData.AccessAndMobilitySubscriptionData.Gpsis[0] = gpsi
-		// create a msisdn-supi map
-		logger.ProcLog.Infof("PostSubscriberByID gpsi: %+v", subsData.AccessAndMobilitySubscriptionData.Gpsis[0])
-		identityDataOperation(c.Request.Context(), ueId, gpsi, "post")
-
-		// Lookup same UE ID of other tenant's subscription.
-		if claims != nil {
-			authSubsDataInterface, err_get := orNil(
-				dbOp().GetWebAuthenticationSubscription(c.Request.Context(), ueId))
-			if err_get != nil {
-				logger.ProcLog.Errorf("PostSubscriberByID err: %+v", err_get)
-				c.JSON(http.StatusInternalServerError, gin.H{})
-				return
-			}
-			if len(authSubsDataInterface) > 0 {
-				c.JSON(http.StatusConflict, gin.H{"cause": ueId + " already exists"})
-				return
-			}
+		if len(gpsis) > 0 {
+			gpsis[0] = gpsi
 		}
-		dbOperation(c.Request.Context(), ueId, servingPlmnId, "post", &subsData, nil, claims, false)
+		logger.ProcLog.Infof("PostSubscriberByID gpsi: %+v", gpsi)
+		err = dbOperation(c.Request.Context(), ueId, servingPlmnId, "post", &subsData, nil, claims, false)
+		if err != nil {
+			respondWriteError(c, ueId, err)
+			return
+		}
 	}
 	c.JSON(http.StatusCreated, gin.H{})
 }
 
-// ctfang
-
-func validate(ctx context.Context, supi string, gpsi string) bool {
-	// If GPSI is empty, skip to check it.
-	if gpsi == "msisdn-" {
-		return true
-	}
-	identityData, err := orNil(dbOp().GetIdentityByGpsi(ctx, gpsi))
-	if err != nil {
-		logger.ProcLog.Errorf("GetSubscriberByID err: %+v", err)
-	}
-	if identityData != nil && identityData["ueId"] != supi {
-		return false
-	} else {
-		return true
+// respondWriteError answers a subscriber write or delete that dbOperation
+// reported as failed.
+func respondWriteError(c *gin.Context, ueId string, err error) {
+	switch {
+	case errors.Is(err, db.ErrAlreadyExists):
+		c.JSON(http.StatusConflict, gin.H{"cause": ueId + " already exists"})
+	case errors.Is(err, db.ErrGpsiInUse):
+		c.JSON(http.StatusBadRequest, gin.H{"cause": "duplicate gpsi"})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{})
 	}
 }
 
-func identityDataOperation(ctx context.Context, supi string, gpsi string, method string) {
-	if method == "put" || method == "post" {
-		if gpsi != "" {
-			if err := dbOp().PutIdentityData(ctx, supi, gpsi); err != nil {
-				logger.ProcLog.Errorf("PutIdentityData err: %+v", err)
-			}
-		} else {
-			// delete
-			if err := dbOp().DeleteIdentityData(ctx, supi); err != nil {
-				logger.ProcLog.Errorf("DeleteIdentityData err: %+v", err)
-			}
-		}
-	}
-}
-
-// dbOperation writes or deletes subscribers through the DB layer. The DB
-// layer carries on after a failed write and returns the failures joined; they
-// are logged one per line and the handlers keep answering as before (errors
-// were only logged here too).
+// dbOperation writes or deletes subscribers through the DB layer, notifies CHF
+// of the sessions it recharged, and returns what failed. MongoDB carries on
+// after a failed write, so there can be sessions to notify although it returns
+// an error (the failures joined; they are logged one per line).
 func dbOperation(
 	ctx context.Context,
 	ueId string,
@@ -1444,8 +1426,9 @@ func dbOperation(
 	subsDatas []*SubsListIE,
 	claims jwt.MapClaims,
 	multiple bool,
-) {
+) error {
 	key := db.SubscriberKey{UeId: ueId, ServingPlmnId: servingPlmnId}
+	var err error
 
 	switch method {
 	case "delete":
@@ -1454,16 +1437,18 @@ func dbOperation(
 			for _, s := range subsDatas {
 				keys = append(keys, db.SubscriberKey{UeId: s.UeId, ServingPlmnId: s.PlmnID})
 			}
-			logDbErrors("DeleteMultipleSubscribers", dbOp().DeleteSubscribers(ctx, keys, tenantScope(claims)))
+			err = dbOp().DeleteSubscribers(ctx, keys, tenantScope(claims))
+			logDbErrors("DeleteMultipleSubscribers", err)
 		} else {
-			logDbErrors("DeleteSubscriberByID", dbOp().DeleteSubscriber(ctx, key, tenantScope(claims)))
+			err = dbOp().DeleteSubscriber(ctx, key, tenantScope(claims))
+			logDbErrors("DeleteSubscriberByID", err)
 		}
 	case "post", "put":
-		sub := toSubscriberWrite(key, subsData, claims)
-		var (
-			events []db.RechargeEvent
-			err    error
-		)
+		sub, convertErr := toSubscriberWrite(key, subsData, claims)
+		if convertErr != nil {
+			return convertErr
+		}
+		var events []db.RechargeEvent
 		if method == "put" {
 			events, err = dbOp().ReplaceSubscriber(ctx, sub)
 			logDbErrors("PutSubscriberByID", err)
@@ -1475,13 +1460,25 @@ func dbOperation(
 			go sendChfRecharge(ev.UeId, ev.RatingGroup)
 		}
 	}
+	return err
 }
 
 // toSubscriberWrite converts the API body into the records the DB layer stores.
-func toSubscriberWrite(key db.SubscriberKey, subsData *SubsData, claims jwt.MapClaims) *db.SubscriberWrite {
-	authSubs, errModel := WebAuthSubToModels(subsData.WebAuthenticationSubscription)
-	if errModel != nil {
-		logger.ProcLog.Errorf("WebAuthSubToModels err: %+v", errModel)
+func toSubscriberWrite(
+	key db.SubscriberKey, subsData *SubsData, claims jwt.MapClaims,
+) (*db.SubscriberWrite, error) {
+	// The handlers answer 400 to data that can't be converted
+	// (validateSubscriberAuthForWrite). Never store a subscriber without a key.
+	authSubs, err := WebAuthSubToModels(subsData.WebAuthenticationSubscription)
+	if err != nil {
+		return nil, err
+	}
+	amData := toBsonM(subsData.AccessAndMobilitySubscriptionData)
+	gpsis := subsData.AccessAndMobilitySubscriptionData.Gpsis
+	if len(gpsis) == 0 {
+		// The model omits an empty list, and a write keeps stored fields that are
+		// not in the document. Store it, or amData keeps a GPSI the UE gave up.
+		amData["gpsis"] = []string{}
 	}
 	tenantId, _ := getClaimString(claims, "tenantId")
 
@@ -1498,9 +1495,10 @@ func toSubscriberWrite(key db.SubscriberKey, subsData *SubsData, claims jwt.MapC
 	sub := &db.SubscriberWrite{
 		SubscriberKey:                 key,
 		TenantId:                      tenantId,
+		Gpsi:                          getMsisdn(gpsis),
 		WebAuthenticationSubscription: toBsonM(subsData.WebAuthenticationSubscription),
 		AuthenticationSubscription:    toBsonM(authSubs),
-		AmData:                        toBsonM(subsData.AccessAndMobilitySubscriptionData),
+		AmData:                        amData,
 		SmfSelectionData:              toBsonM(subsData.SmfSelectionSubscriptionData),
 		AmPolicyData:                  toBsonM(subsData.AmPolicyData),
 		SmPolicyData:                  toBsonM(subsData.SmPolicyData),
@@ -1531,7 +1529,7 @@ func toSubscriberWrite(key db.SubscriberKey, subsData *SubsData, claims jwt.MapC
 			Quota:  chargingData.Quota,
 		})
 	}
-	return sub
+	return sub, nil
 }
 
 // Put subscriber by IMSI(ueId) and PlmnID(servingPlmnId)
@@ -1578,21 +1576,16 @@ func PutSubscriberByID(c *gin.Context) {
 	if !validateSubscriberSMPolicyForWrite(c, &subsData) {
 		return
 	}
-
-	// modify a gpsi-supi map
-	gpsi := getMsisdn(toBsonM(subsData.AccessAndMobilitySubscriptionData)["gpsis"])
-	if !validate(c.Request.Context(), ueId, gpsi) {
-		logger.ProcLog.Errorf("duplicate gpsi: %v", gpsi)
-		c.JSON(http.StatusBadRequest, gin.H{
-			"cause": "duplicate gpsi",
-		})
+	if _, ok = validateSubscriberAuthForWrite(c, &subsData); !ok {
 		return
 	}
 
-	logger.ProcLog.Infof("PutSubscriberByID gpsi: %+v", gpsi)
-	identityDataOperation(c.Request.Context(), ueId, gpsi, "put")
-
-	dbOperation(c.Request.Context(), ueId, servingPlmnId, "put", &subsData, nil, writeClaims, false)
+	logger.ProcLog.Infof("PutSubscriberByID gpsi: %+v", subsData.AccessAndMobilitySubscriptionData.Gpsis)
+	err = dbOperation(c.Request.Context(), ueId, servingPlmnId, "put", &subsData, nil, writeClaims, false)
+	if err != nil {
+		respondWriteError(c, ueId, err)
+		return
+	}
 	c.Status(http.StatusNoContent)
 }
 
@@ -1639,6 +1632,10 @@ func PatchSubscriberByID(c *gin.Context) {
 	if !validateSubscriberSMPolicyForWrite(c, &subsData) {
 		return
 	}
+	authSubs, ok := validateSubscriberAuthForWrite(c, &subsData)
+	if !ok {
+		return
+	}
 	smPolicyDataBsonM := toBsonM(subsData.SmPolicyData)
 	// With S-NSSAI entries the whole merged policy is written back (PutOne)
 	// to drop old key aliases; otherwise it is merge-patched like the rest.
@@ -1660,11 +1657,6 @@ func PatchSubscriberByID(c *gin.Context) {
 	}
 
 	tenantId, _ := subscriberTenantID(amData)
-
-	authSubs, errModels := WebAuthSubToModels(subsData.WebAuthenticationSubscription)
-	if errModels != nil {
-		logger.ProcLog.Errorf("WebAuthSubToModels err: %+v", errModels)
-	}
 
 	patch := &db.SubscriberPatch{
 		SubscriberKey:                 db.SubscriberKey{UeId: supi, ServingPlmnId: servingPlmnId},
@@ -1721,7 +1713,11 @@ func DeleteSubscriberByID(c *gin.Context) {
 		return
 	}
 
-	dbOperation(c.Request.Context(), supi, servingPlmnId, "delete", nil, nil, claims, false)
+	err = dbOperation(c.Request.Context(), supi, servingPlmnId, "delete", nil, nil, claims, false)
+	if err != nil {
+		respondWriteError(c, supi, err)
+		return
+	}
 
 	c.Status(http.StatusNoContent)
 }
@@ -1765,7 +1761,11 @@ func DeleteMultipleSubscribers(c *gin.Context) {
 		}
 	}
 
-	dbOperation(c.Request.Context(), "", "", "delete", nil, subsDatas, claims, true)
+	err = dbOperation(c.Request.Context(), "", "", "delete", nil, subsDatas, claims, true)
+	if err != nil {
+		respondWriteError(c, "", err)
+		return
+	}
 
 	c.Status(http.StatusNoContent)
 }
