@@ -18,6 +18,7 @@ import (
 	"github.com/free5gc/util/nfheartbeat"
 	"github.com/free5gc/util/serviceuri"
 	"github.com/free5gc/webconsole/backend/factory"
+	"github.com/free5gc/webconsole/backend/internal/db"
 	"github.com/free5gc/webconsole/backend/logger"
 )
 
@@ -50,6 +51,10 @@ type WEBUIContext struct {
 	// Interval in seconds from the last registration response.
 	// Written before the heartbeat starts, then only on its goroutine.
 	heartbeatTimer int32
+
+	// DB is created by webui_service before the router starts
+	// (dbfactory.NewWebconsoleDb) and closed on Terminate.
+	DB db.WebconsoleDbOperation
 }
 
 type NfOamInstance struct {

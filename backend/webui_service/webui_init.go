@@ -14,10 +14,11 @@ import (
 	"github.com/gin-contrib/cors"
 	"github.com/sirupsen/logrus"
 
-	"github.com/free5gc/util/mongoapi"
 	"github.com/free5gc/webconsole/backend/WebUI"
 	"github.com/free5gc/webconsole/backend/billing"
 	"github.com/free5gc/webconsole/backend/factory"
+	"github.com/free5gc/webconsole/backend/internal/db"
+	"github.com/free5gc/webconsole/backend/internal/db/dbfactory"
 	"github.com/free5gc/webconsole/backend/logger"
 	"github.com/free5gc/webconsole/backend/webui_context"
 )
@@ -102,15 +103,20 @@ func (a *WebuiApp) SetReportCaller(reportCaller bool) {
 
 func (a *WebuiApp) Start(tlsKeyLogPath string) {
 	// get config file info from WebUIConfig
-	mongodb := factory.WebuiConfig.Configuration.Mongodb
+	dbCfg := factory.WebuiConfig.Configuration.Db
 	webServer := factory.WebuiConfig.Configuration.WebServer
 	billingServer := factory.WebuiConfig.Configuration.BillingServer
 
-	// Connect to MongoDB
-	if err := mongoapi.SetMongoDB(mongodb.Name, mongodb.Url); err != nil {
-		logger.InitLog.Errorf("Server start err: %+v", err)
-		return
+	// Connect to the database before anything that uses it.
+	dbOp, dbErr := connectDb(a.ctx, dbRetryInterval, dbRetryLimit,
+		func(ctx context.Context) (db.WebconsoleDbOperation, error) {
+			return dbfactory.NewWebconsoleDb(ctx, dbCfg)
+		})
+	if dbErr != nil {
+		// Exit with a non-zero code, so that a supervisor can restart webconsole.
+		logger.InitLog.Fatalf("Server start err: %+v", dbErr)
 	}
+	a.webuiCtx.DB = dbOp
 
 	logger.InitLog.Infoln("Server started")
 
@@ -226,6 +232,14 @@ func (a *WebuiApp) Terminate() {
 	<-a.registrationDone
 	// no heartbeat PATCH or re-registration PUT may land after the deregistration
 	webui_context.WaitHeartbeatStopped()
+
+	if a.webuiCtx.DB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ServerShutdownTimeout)
+		if err := a.webuiCtx.DB.Close(ctx); err != nil {
+			logger.InitLog.Errorf("Close DB err: %+v", err)
+		}
+		cancel()
+	}
 
 	// Deregister with NRF
 	if a.webuiCtx.IsRegistered {

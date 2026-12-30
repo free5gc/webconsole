@@ -11,13 +11,11 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
-	"go.mongodb.org/mongo-driver/bson"
 
 	"github.com/free5gc/chf/cdr/asn"
 	"github.com/free5gc/chf/cdr/cdrFile"
 	"github.com/free5gc/chf/cdr/cdrType"
 	"github.com/free5gc/openapi/models"
-	"github.com/free5gc/util/mongoapi"
 	"github.com/free5gc/webconsole/backend/logger"
 	"github.com/free5gc/webconsole/backend/webui_context"
 )
@@ -114,13 +112,9 @@ func GetChargingData(c *gin.Context) {
 		return
 	}
 
-	filter := bson.M{
-		"chargingMethod": chargingMethod,
-		"ratingGroup":    nil,
-	}
-	chargingDataInterface, err := mongoapi.RestfulAPIGetMany(chargingDataColl, filter)
+	chargingDataInterface, err := dbOp().ListChargingData(c.Request.Context(), chargingMethod)
 	if err != nil {
-		logger.BillingLog.Errorf("mongoapi error: %+v", err)
+		logger.BillingLog.Errorf("db error: %+v", err)
 	}
 
 	chargingDataBsonA := toBsonA(chargingDataInterface)
@@ -212,16 +206,12 @@ func GetChargingRecord(c *gin.Context) {
 		}
 
 		for rg, du := range ratingGroupDataUsages {
-			filter := bson.M{
-				"ueId":        supi,
-				"ratingGroup": rg,
-			}
-			chargingDataInterface, err_get := mongoapi.RestfulAPIGetOne(chargingDataColl, filter)
+			chargingDataInterface, err_get := orNil(dbOp().GetChargingDataByRatingGroup(c.Request.Context(), supi, rg))
 			if err_get != nil {
 				logger.ProcLog.Errorf("PostSubscriberByID err: %+v", err_get)
 			}
 			if len(chargingDataInterface) == 0 {
-				logger.BillingLog.Warningf("ratingGroup: %d not found in mongoapi, may change the rg id", rg)
+				logger.BillingLog.Warningf("ratingGroup: %d not found in db, may change the rg id", rg)
 				continue
 			}
 

@@ -2,92 +2,51 @@ package WebUI
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
+	"go.uber.org/mock/gomock"
 
-	"github.com/free5gc/util/mongoapi"
+	"github.com/free5gc/webconsole/backend/internal/db"
+	"github.com/free5gc/webconsole/backend/internal/db/mocks"
+	"github.com/free5gc/webconsole/backend/webui_context"
 )
 
-func TestRechargeActiveSessionsUpdatesBalanceAndNotifiesCHF(t *testing.T) {
-	const (
-		database = "recharge_test"
-		ueId     = "imsi-208930000000001"
-		plmn     = "20893"
-	)
-	oldClient, oldDB, oldSend := mongoapi.Client, chargingDatabase, sendChfRecharge
-	mongoapi.Client = nil
-	require.NoError(t, mongoapi.SetMongoDB(database, "mongodb://localhost:27017"))
-	client := mongoapi.Client
-	t.Cleanup(func() {
-		mongoapi.Client, chargingDatabase, sendChfRecharge = oldClient, oldDB, oldSend
-		require.NoError(t, client.Disconnect(context.Background()))
-	})
+// TestDbOperationNotifiesCHF: the handler notifies CHF of every session the DB
+// layer recharged, also when the write failed in part (MongoDB), and hands it
+// the charging templates as they are stored.
+func TestDbOperationNotifiesCHF(t *testing.T) {
+	const ueId, plmn = "imsi-208930000000001", "20893"
+	mockDb := mocks.NewMockWebconsoleDbOperation(gomock.NewController(t))
+	self := webui_context.GetSelf()
+	oldDb, oldSend := self.DB, sendChfRecharge
+	self.DB = mockDb
+	t.Cleanup(func() { self.DB, sendChfRecharge = oldDb, oldSend })
+	notified := make(chan db.RechargeEvent, 2)
+	sendChfRecharge = func(ue string, rg int32) { notified <- db.RechargeEvent{UeId: ue, RatingGroup: rg} }
 
-	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
-	mt.Run("online quota change", func(mt *mtest.T) {
-		mongoapi.Client = mt.Client
-		chargingDatabase = func() *mongo.Database { return mt.Client.Database(database) }
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		var notified []int32
-		wg.Add(1)
-		sendChfRecharge = func(ue string, rg int32) {
-			defer wg.Done()
-			require.Equal(mt, ueId, ue)
-			mu.Lock()
-			notified = append(notified, rg)
-			mu.Unlock()
-		}
-
-		id := primitive.NewObjectID()
-		mt.AddMockResponses(
-			mtest.CreateCursorResponse(0, database+"."+chargingDataColl, mtest.FirstBatch, bson.D{
-				{Key: "_id", Value: id},
-				{Key: "ueId", Value: ueId},
-				{Key: "ratingGroup", Value: int32(7)},
-				{Key: "quota", Value: "40"},
-			}),
-			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}, bson.E{Key: "nModified", Value: 1}),
-		)
-		before := map[string]chargingTemplateSnapshot{
-			chargingTemplateKey("01010203", "", 0, ""): {method: ChargingOnline, quota: "100"},
-			chargingTemplateKey("01112233", "", 0, ""): {method: ChargingOnline, quota: "500"},
-		}
-		// A flow keeps its identity when qosRef is renumbered.
-		require.Equal(mt, chargingTemplateKey("01010203", "internet", 1, "1.1.1.1/32"),
-			chargingTemplateKey("01010203", "internet", 3, "1.1.1.1/32"))
-		rechargeActiveSessions(ueId, plmn, before, []ChargingData{
-			{Snssai: "01010203", ChargingMethod: ChargingOnline, Quota: "1000"},
-			// Unchanged quota and offline templates must not touch sessions.
-			{Snssai: "01112233", ChargingMethod: ChargingOnline, Quota: "500"},
-			{Snssai: "01010203", Dnn: "internet", Filter: "1.1.1.1/32", ChargingMethod: ChargingOffline, Quota: "0"},
+	failure := errors.New("one collection failed")
+	events := []db.RechargeEvent{{UeId: ueId, RatingGroup: 7}, {UeId: ueId, RatingGroup: 8}}
+	mockDb.EXPECT().ReplaceSubscriber(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, sub *db.SubscriberWrite) ([]db.RechargeEvent, error) {
+			require.Len(t, sub.ChargingData, 2)
+			online, offline := sub.ChargingData[0], sub.ChargingData[1]
+			require.Equal(t, "1000", online.Quota)
+			require.Equal(t, 0, online.Doc["qosRef"], "qosRef 0 is stored")
+			require.Equal(t, "0", offline.Quota, "offline charging has no quota")
+			require.Equal(t, "0", offline.Doc["quota"])
+			return events, failure
 		})
-		wg.Wait()
-		require.Equal(mt, []int32{7}, notified)
-
-		var update bson.Raw
-		for _, event := range mt.GetAllStartedEvents() {
-			if event.CommandName == "update" {
-				update = event.Command
-			}
-		}
-		require.NotNil(mt, update, "session balance was not updated")
-		entries, err := update.Lookup("updates").Array().Values()
-		require.NoError(mt, err)
-		entry := entries[0].Document()
-		require.Equal(mt, "40", entry.Lookup("q", "quota").StringValue(), "update must compare-and-swap")
-		require.Equal(mt, id, entry.Lookup("q", "_id").ObjectID())
-		require.Equal(mt, "1000", entry.Lookup("u", "$set", "quota").StringValue())
-		require.Equal(mt, 2, len(mt.GetAllStartedEvents()), "only one template changed")
-	})
+	subsData := testSubsData()
+	subsData.ChargingDatas = []ChargingData{
+		{Snssai: "01010203", ChargingMethod: ChargingOnline, Quota: "1000"},
+		{Snssai: "01112233", ChargingMethod: ChargingOffline, Quota: "500"},
+	}
+	require.ErrorIs(t, dbOperation(t.Context(), ueId, plmn, "put", subsData, nil, nil, false), failure)
+	require.ElementsMatch(t, events, []db.RechargeEvent{<-notified, <-notified})
 }
 
 func TestPutRechargeCallsCHF(t *testing.T) {
@@ -117,36 +76,4 @@ func TestPutRechargeAcceptsSelfSignedSBI(t *testing.T) {
 	defer server.Close()
 	noToken := func(*http.Request, context.Context) error { return nil }
 	require.NoError(t, putRecharge(context.Background(), server.URL, "imsi-208930000000001", 7, noToken))
-}
-
-func TestRechargeMatchesFlowSessionsWithoutQosRef(t *testing.T) {
-	const database = "recharge_flow_test"
-	oldClient, oldDB, oldSend := mongoapi.Client, chargingDatabase, sendChfRecharge
-	mongoapi.Client = nil
-	require.NoError(t, mongoapi.SetMongoDB(database, "mongodb://localhost:27017"))
-	client := mongoapi.Client
-	t.Cleanup(func() {
-		mongoapi.Client, chargingDatabase, sendChfRecharge = oldClient, oldDB, oldSend
-		require.NoError(t, client.Disconnect(context.Background()))
-	})
-	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
-	mt.Run("renumbered flow", func(mt *mtest.T) {
-		chargingDatabase = func() *mongo.Database { return mt.Client.Database(database) }
-		sendChfRecharge = func(string, int32) {}
-		mt.AddMockResponses(mtest.CreateCursorResponse(0, database+"."+chargingDataColl, mtest.FirstBatch))
-		// The flow was qosRef 1 before an earlier flow was inserted; now it is 2.
-		before := map[string]chargingTemplateSnapshot{
-			chargingTemplateKey("01010203", "internet", 1, "1.1.1.1/32"): {method: ChargingOnline, quota: "100"},
-		}
-		rechargeActiveSessions("imsi-208930000000001", "20893", before, []ChargingData{{
-			Snssai: "01010203", Dnn: "internet", Filter: "1.1.1.1/32", QosRef: 2,
-			ChargingMethod: ChargingOnline, Quota: "900",
-		}})
-		events := mt.GetAllStartedEvents()
-		require.Len(mt, events, 1, "the changed flow must be looked up")
-		filter := events[0].Command.Lookup("filter").Document()
-		_, err := filter.LookupErr("qosRef")
-		require.Error(mt, err, "flow sessions must not be matched by qosRef")
-		require.Equal(mt, "1.1.1.1/32", filter.Lookup("filter").StringValue())
-	})
 }
