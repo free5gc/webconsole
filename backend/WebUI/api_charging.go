@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"reflect"
@@ -54,11 +55,19 @@ func parseCDR(supi string) (map[int64]RatingGroupDataUsage, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseCDRFile(fileName), nil
+}
 
+// parseCDRFile returns the usage of each rating group in the CDR file. The file also keeps the CDRs of
+// ended charging sessions, and new ones can have their rating groups. A session has ended, and does not
+// count, if a later one has its PDU session ID or one of its rating groups.
+func parseCDRFile(fileName string) map[int64]RatingGroupDataUsage {
 	newCdrFile := cdrFile.CDRFile{}
 
 	newCdrFile.Decoding(fileName)
-	dataUsage := make(map[int64]RatingGroupDataUsage)
+	usage := make(map[string]map[int64]RatingGroupDataUsage) // of each charging session
+	pduSession := make(map[string]int64)
+	lastOfPduSession, lastOfRatingGroup := make(map[int64]string), make(map[int64]string)
 
 	for _, cdr := range newCdrFile.CdrList {
 		recvByte := cdr.CdrByte
@@ -70,10 +79,22 @@ func parseCDR(supi string) (map[int64]RatingGroupDataUsage, error) {
 		}
 
 		chargingRecord := *(val.(*cdrType.ChargingRecord))
+		var session string
+		if id := chargingRecord.ChargingSessionIdentifier; id != nil {
+			session = string(id.Value)
+		}
+		if usage[session] == nil {
+			usage[session] = make(map[int64]RatingGroupDataUsage)
+		}
+		if info := chargingRecord.PDUSessionChargingInformation; info != nil {
+			pduSession[session] = info.PDUSessionId.Value
+			lastOfPduSession[info.PDUSessionId.Value] = session
+		}
 
 		for _, multipleUnitUsage := range chargingRecord.ListOfMultipleUnitUsage {
 			rg := multipleUnitUsage.RatingGroup.Value
-			du := dataUsage[rg]
+			lastOfRatingGroup[rg] = session
+			du := usage[session][rg]
 
 			du.Snssai = fmt.Sprintf("%02d", chargingRecord.PDUSessionChargingInformation.NetworkSliceInstanceID.SST.Value) +
 				string(chargingRecord.PDUSessionChargingInformation.NetworkSliceInstanceID.SD.Value)
@@ -86,11 +107,21 @@ func parseCDR(supi string) (map[int64]RatingGroupDataUsage, error) {
 				du.DlVol += usedUnitContainer.DataVolumeDownlink.Value
 			}
 
-			dataUsage[rg] = du
+			usage[session][rg] = du
 		}
 	}
 
-	return dataUsage, nil
+	dataUsage := make(map[int64]RatingGroupDataUsage)
+	for session, groups := range usage {
+		ended := lastOfPduSession[pduSession[session]] != session
+		for rg := range groups {
+			ended = ended || lastOfRatingGroup[rg] != session
+		}
+		if !ended {
+			maps.Copy(dataUsage, groups)
+		}
+	}
+	return dataUsage
 }
 
 func GetChargingData(c *gin.Context) {
